@@ -47,7 +47,9 @@ jobs:
 
       # 渲染层真实布局自动化（Issue #8 / #4）：
       # 用真实浏览器量实际渲染几何，而不是断言样式表文本。
+      # UI 套件只在这里跑一次；下面的 test:unit 不含 UI，避免重复执行与重复构建。
       - name: UI layout automation
         run: npm run test:ui
-      - name: Run all tests
-        run: npm test
+
+      - name: Run unit tests
+        run: npm run test:unit

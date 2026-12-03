@@ -19,16 +19,41 @@ import { fileURLToPath } from 'node:url';
  * 这些只有把真实渲染结果量出来才能回答。所以这里起一个 Chromium，
  * 加载真实构建产物，用真实 DOM 几何做断言。
  *
+ * ## 断言分两层
+ *
+ * 几何层：元素边界、实际列宽、自身内容宽 vs 可视宽——回答「有没有被裁掉」。
+ * 语义层：标签文本、指标数量契约、可见性、列数区间、内容可达——
+ * 回答「排得对不对」。只有几何层的话，隐藏指标或列数不合理但仍不越界都会蒙混过关。
+ *
  * ## 浏览器端代码为什么是字符串
  *
  * tsx / esbuild 的 keepNames 会给函数插 __name(...) 辅助调用，
  * 而 page.evaluate(fn) 把函数源码搬进浏览器上下文执行——那里没有 __name。
  * 写成字符串可以原样送进浏览器，不受转译影响。
+ * 同样的理由：仓库的 test tsconfig 不带 DOM lib，函数形式里的 document 也会报 TS2584。
  */
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(here, '..');
 const distRoot = path.join(repoRoot, 'dist');
+
+/**
+ * mock 后端（src/lib/mock.ts）约定的固定契约。
+ * 语义断言锚定这些值，而不是随手写死一个数字。
+ */
+const MOCK_SOURCE_ROOT = 'D:\\资料库\\主目录';
+const MOCK_TARGET_ROOT = 'E:\\备份仓\\每日快照';
+
+/** 进度面板渲染的指标标签，顺序与 ProgressPanel.tsx 一致。 */
+const EXPECTED_METRIC_LABELS = [
+  '文件总数',
+  '需写入',
+  '待删除',
+  '已传输',
+  '写入速度',
+  '已用时',
+  '预计剩余',
+];
 
 const MIME: Record<string, string> = {
   '.html': 'text/html; charset=utf-8',
@@ -98,16 +123,37 @@ interface LayoutFacts {
   leftPane: { left: number; right: number; width: number } | null;
   rightPane: { left: number; right: number; width: number } | null;
   splitter: { left: number; right: number; width: number } | null;
-  metrics: Array<{ label: string; left: number; right: number; width: number; top: number; visible: boolean }>;
+  metrics: Array<{
+    label: string;
+    text: string;
+    left: number;
+    right: number;
+    width: number;
+    top: number;
+    visible: boolean;
+    hiddenByCss: boolean;
+  }>;
   metricGridColumns: string;
   metricGridWidth: number;
+  metricGridLeft: number;
+  metricGridRight: number;
   banners: Array<{ text: string; left: number; right: number; scrollWidth: number; clientWidth: number }>;
-  diagnosticsButtons: Array<{ text: string; left: number; right: number; visible: boolean }>;
+  diagnosticsButtons: Array<{
+    text: string;
+    left: number;
+    right: number;
+    visible: boolean;
+    disabled: boolean;
+    hiddenByCss: boolean;
+  }>;
   overflowing: Array<{ selector: string; scrollWidth: number; clientWidth: number }>;
+  planTitleVisible: boolean;
+  planGroupCount: number;
+  sourcePath: string;
+  targetPath: string;
 }
 
-
-/** Browser-side measurement function, sent as a string so it runs untransformed in the page. */
+/** Browser-side measurement, sent as a string so it runs untransformed in the page. */
 const MEASURE_FN = String.raw`
 (() => {
   const box = (el) => {
@@ -115,12 +161,22 @@ const MEASURE_FN = String.raw`
     const r = el.getBoundingClientRect();
     return { left: r.left, right: r.right, width: r.width };
   };
+  const isHidden = (el) => {
+    const style = getComputedStyle(el);
+    const r = el.getBoundingClientRect();
+    return style.display === 'none' || style.visibility === 'hidden' || Number(style.opacity) <= 0.01 || r.width <= 0 || r.height <= 0;
+  };
   const metrics = Array.from(document.querySelectorAll('.metric')).map((el) => {
     const r = el.getBoundingClientRect();
-    const label = el.querySelector('.metric-label');
-    const style = getComputedStyle(el);
-    const visible = r.width > 0 && r.height > 0 && style.visibility !== 'hidden' && style.display !== 'none' && Number(style.opacity) > 0.01;
-    return { label: label ? label.textContent.trim() : '', left: r.left, right: r.right, width: r.width, top: r.top, visible: visible };
+    const labelEl = el.querySelector('.metric-label');
+    const hidden = isHidden(el);
+    return {
+      label: labelEl ? labelEl.textContent.trim() : '',
+      text: (el.textContent || '').trim(),
+      left: r.left, right: r.right, width: r.width, top: r.top,
+      visible: !hidden,
+      hiddenByCss: hidden
+    };
   });
   const banners = Array.from(document.querySelectorAll('.banner-text')).map((el) => {
     const r = el.getBoundingClientRect();
@@ -128,8 +184,14 @@ const MEASURE_FN = String.raw`
   });
   const diagnosticsButtons = Array.from(document.querySelectorAll('.media-diagnostics-actions .btn')).map((el) => {
     const r = el.getBoundingClientRect();
-    const style = getComputedStyle(el);
-    return { text: (el.textContent || '').trim().slice(0, 30), left: r.left, right: r.right, visible: r.width > 0 && r.height > 0 && style.visibility !== 'hidden' };
+    const hidden = isHidden(el);
+    return {
+      text: (el.textContent || '').trim().slice(0, 30),
+      left: r.left, right: r.right,
+      visible: !hidden,
+      disabled: el.disabled === true,
+      hiddenByCss: hidden
+    };
   });
   const overflowing = [];
   const candidates = document.querySelectorAll('.app, .workspace, .pane, .pane-body, .metric-grid, .metric, .banner, .media-diagnostics');
@@ -142,6 +204,10 @@ const MEASURE_FN = String.raw`
   const grid = document.querySelector('.metric-grid');
   const ws = document.querySelector('.workspace');
   const appEl = document.querySelector('.app');
+  const gridBox = grid ? grid.getBoundingClientRect() : null;
+  const titles = Array.from(document.querySelectorAll('.section-title'));
+  const planTitle = titles.find((n) => n.textContent.trim() === '备份计划');
+  const fields = Array.from(document.querySelectorAll('.path-field'));
   return {
     viewportWidth: window.innerWidth,
     viewportHeight: window.innerHeight,
@@ -154,10 +220,16 @@ const MEASURE_FN = String.raw`
     splitter: box(document.querySelector('.splitter')),
     metrics: metrics,
     metricGridColumns: grid ? getComputedStyle(grid).gridTemplateColumns : '',
-    metricGridWidth: grid ? grid.getBoundingClientRect().width : -1,
+    metricGridWidth: gridBox ? gridBox.width : -1,
+    metricGridLeft: gridBox ? gridBox.left : -1,
+    metricGridRight: gridBox ? gridBox.right : -1,
     banners: banners,
     diagnosticsButtons: diagnosticsButtons,
-    overflowing: overflowing
+    overflowing: overflowing,
+    planTitleVisible: !!planTitle && !isHidden(planTitle),
+    planGroupCount: document.querySelectorAll('.plan-group').length,
+    sourcePath: fields.length > 0 ? fields[0].value : '',
+    targetPath: fields.length > 1 ? fields[1].value : ''
   };
 })()
 `;
@@ -166,23 +238,91 @@ async function measure(page: Page): Promise<LayoutFacts> {
   return (await page.evaluate(MEASURE_FN)) as LayoutFacts;
 }
 
-/** Drive the UI into the state where progress metrics are rendered. */
+/**
+ * 浏览器端检查表达式。
+ *
+ * 写成 String.raw 模板而不是函数：仓库的 test tsconfig 不带 DOM lib，
+ * 函数形式里的 document 会直接报 TS2584。
+ *
+ * 也不能直接当 page.evaluate / page.waitForFunction 的函数参数传：
+ * Playwright 对字符串按「表达式」求值，箭头函数表达式求值结果是函数对象，
+ * 永远为真，于是立刻返回——等于没等。
+ * 所以下面这些只是「源代码」，由 waitUntil 用 new Function 现场构造真正的函数。
+ */
+const CHECK_SOURCE_PATH = String.raw`
+(expected) => {
+  const fields = document.querySelectorAll('.path-field');
+  return fields.length > 0 && fields[0].value === expected;
+}`;
+
+const CHECK_TARGET_PATH = String.raw`
+(expected) => {
+  const fields = document.querySelectorAll('.path-field');
+  return fields.length > 1 && fields[1].value === expected;
+}`;
+
+const CHECK_PLAN = String.raw`
+() => {
+  const titles = Array.from(document.querySelectorAll('.section-title'));
+  const plan = titles.some((n) => n.textContent.trim() === '备份计划');
+  return plan && document.querySelectorAll('.metric').length > 0;
+}`;
+
+/**
+ * 轮询等待某个浏览器端条件成立。
+ *
+ * 用 page.evaluate 反复求值，而不是 waitForFunction：
+ * waitForFunction 收字符串时按表达式求值，箭头函数表达式永远为真，会假通过。
+ * 页面端的函数用 new Function 从字符串现场构造——这样既能传参，
+ * 又不必让 TypeScript 看到 document（test tsconfig 不带 DOM lib）。
+ * 超时直接抛错：前置条件不满足时继续跑后续断言，
+ * 只会把「驱动失败」伪装成「布局有问题」。
+ */
+async function waitUntil(
+  page: Page,
+  expression: string,
+  arg: unknown,
+  timeoutMs: number,
+  description: string,
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const ok = (await page.evaluate(
+      ({ source, value }: { source: string; value: unknown }) => {
+        const fn = new Function('return ' + source.trim())() as (v: unknown) => boolean;
+        return fn(value);
+      },
+      { source: expression, value: arg },
+    )) as boolean;
+    if (ok) return;
+    if (Date.now() > deadline) {
+      throw new Error('等待超时（' + timeoutMs + 'ms）：' + description);
+    }
+    await page.waitForTimeout(50);
+  }
+}
+
+/**
+ * 把界面驱动到「已生成备份计划、进度指标已渲染」的状态。
+ *
+ * 关键：等可观测状态，不用固定睡眠。
+ *  - 选完目录后，路径输入框的值必须等于 mock 后端返回的路径；
+ *  - 计划生成后，「备份计划」标题与指标网格必须出现。
+ */
 async function driveToPlan(page: Page): Promise<void> {
   const browseButtons = page.locator('.path-field-row button, .path-field-row .btn');
   const count = await browseButtons.count();
-  for (let i = 0; i < count; i += 1) {
-    await browseButtons.nth(i).click();
-    await page.waitForTimeout(700);
+  if (count < 2) {
+    throw new Error('目录选择按钮数量异常，期望至少 2 个，实际 ' + count);
   }
-  await page
-    .waitForFunction(
-      "() => document.querySelectorAll('.metric').length > 0",
-      undefined,
-      { timeout: 20000 },
-    )
-    .catch(() => {
-      /* continue even without metrics; later assertions report what is missing */
-    });
+
+  await browseButtons.nth(0).click();
+  await waitUntil(page, CHECK_SOURCE_PATH, MOCK_SOURCE_ROOT, 15000, '源目录输入框未出现 mock 返回的路径');
+
+  await browseButtons.nth(1).click();
+  await waitUntil(page, CHECK_TARGET_PATH, MOCK_TARGET_ROOT, 15000, '目标目录输入框未出现 mock 返回的路径');
+
+  await waitUntil(page, CHECK_PLAN, undefined, 20000, '「备份计划」标题与进度指标未出现');
 }
 
 async function main(): Promise<void> {
@@ -198,7 +338,6 @@ async function main(): Promise<void> {
     page.on('pageerror', (err) => pageErrors.push(err.message));
     await page.goto(url, { waitUntil: 'domcontentloaded' });
     await page.waitForSelector('.app', { timeout: 20000 });
-    await page.waitForTimeout(500);
 
     await test('应用加载：无脚本错误，启动骨架已移除', async () => {
       assert.deepEqual(pageErrors, [], '页面不应有未捕获的脚本错误');
@@ -233,7 +372,6 @@ async function main(): Promise<void> {
 
     await test('窄视口：指标网格重排，所有指标都在右栏可视范围内', async () => {
       await page.setViewportSize({ width: 620, height: 700 });
-      await page.waitForTimeout(400);
       await driveToPlan(page);
       const facts = await measure(page);
       if (facts.metrics.length === 0) {
@@ -254,6 +392,42 @@ async function main(): Promise<void> {
             '指标「' + metric.label + '」越出右栏（右边界 ' + metric.right + ' > 右栏 ' + facts.rightPane.right + '）',
           );
         }
+      }
+    });
+
+    await test('语义层：指标标签齐全、数量符合契约、且未被 CSS 隐藏绕过', async () => {
+      const facts = await measure(page);
+      assert.equal(
+        facts.metrics.length,
+        EXPECTED_METRIC_LABELS.length,
+        '指标数量应与面板契约一致，期望 ' + EXPECTED_METRIC_LABELS.length + ' 个，实际 ' + facts.metrics.length + ' 个',
+      );
+      const labels = facts.metrics.map((m) => m.label);
+      for (const expected of EXPECTED_METRIC_LABELS) {
+        assert.ok(labels.includes(expected), '缺少指标「' + expected + '」，实际有：' + labels.join('、'));
+      }
+      for (const metric of facts.metrics) {
+        assert.ok(
+          !metric.hiddenByCss,
+          '指标「' + metric.label + '」被 CSS 隐藏（display:none / visibility:hidden / opacity:0 / 零尺寸），不得靠藏起来规避边界检查',
+        );
+        assert.ok(metric.text.length > 0, '指标「' + metric.label + '」没有可见文本');
+      }
+    });
+
+    await test('语义层：指标网格列数在合理区间，且每列不超网格宽', async () => {
+      const facts = await measure(page);
+      const cols = facts.metricGridColumns.split(' ').filter(Boolean);
+      assert.ok(cols.length > 0, '必须拿到指标网格的实际列宽');
+      assert.ok(
+        cols.length <= EXPECTED_METRIC_LABELS.length,
+        '指标网格列数 ' + cols.length + ' 超过指标总数 ' + EXPECTED_METRIC_LABELS.length + '（不应出现空列）',
+      );
+      for (const col of cols) {
+        const px = Number.parseFloat(col);
+        assert.ok(Number.isFinite(px), '无法解析列宽：' + col);
+        assert.ok(px <= facts.metricGridWidth + 1, '列宽 ' + px + ' 超过网格宽 ' + facts.metricGridWidth);
+        assert.ok(px > 0, '列宽必须为正：' + col);
       }
     });
 
@@ -286,8 +460,13 @@ async function main(): Promise<void> {
 
     await test('窄视口：诊断按钮完整换行，全部落在视口内', async () => {
       const facts = await measure(page);
+      assert.ok(facts.diagnosticsButtons.length > 0, '未找到诊断操作按钮，无法验证换行');
       for (const button of facts.diagnosticsButtons) {
         assert.ok(button.visible, '诊断按钮「' + button.text + '」不可见');
+        assert.ok(
+          !button.hiddenByCss,
+          '诊断按钮「' + button.text + '」被 CSS 隐藏，不得靠藏起来规避边界检查',
+        );
         assert.ok(
           button.right <= facts.viewportWidth + 1,
           '诊断按钮「' + button.text + '」右边界 ' + button.right + ' 超出视口 ' + facts.viewportWidth,
@@ -296,13 +475,18 @@ async function main(): Promise<void> {
       }
     });
 
+    await test('语义层：计划已生成，路径与 mock 契约一致', async () => {
+      const facts = await measure(page);
+      assert.ok(facts.planTitleVisible, '「备份计划」标题未出现，计划尚未生成');
+      assert.ok(facts.planGroupCount > 0, '计划分组数量为 0，视为未生成计划');
+      assert.equal(facts.sourcePath, MOCK_SOURCE_ROOT, '源目录显示值与 mock 返回值不一致');
+      assert.equal(facts.targetPath, MOCK_TARGET_ROOT, '目标目录显示值与 mock 返回值不一致');
+    });
+
     await test('最大化后还原：右栏与分隔条仍然可见且不越界', async () => {
       await page.setViewportSize({ width: 1320, height: 860 });
-      await page.waitForTimeout(200);
       await page.setViewportSize({ width: 1920, height: 1080 });
-      await page.waitForTimeout(300);
       await page.setViewportSize({ width: 1320, height: 860 });
-      await page.waitForTimeout(400);
       const facts = await measure(page);
       assert.ok(facts.rightPane, '还原后必须仍有右栏');
       assert.ok(
@@ -329,7 +513,6 @@ async function main(): Promise<void> {
       await page.mouse.down();
       await page.mouse.move(box.x + 120, box.y + box.height / 2, { steps: 12 });
       await page.mouse.up();
-      await page.waitForTimeout(400);
       const after = await measure(page);
       assert.ok(after.leftPane && after.rightPane, '拖拽后两栏都必须存在');
       assert.ok(
@@ -354,7 +537,6 @@ async function main(): Promise<void> {
       await page.mouse.down();
       await page.mouse.move(box.x + 700, box.y + box.height / 2, { steps: 16 });
       await page.mouse.up();
-      await page.waitForTimeout(500);
       const expand = page.locator('.splitter-expand');
       const expandCount = await expand.count();
       if (expandCount === 0) {
