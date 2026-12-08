@@ -8,7 +8,7 @@ import { buildPlan } from '../electron/engine/planner';
 import { readManifest, writeManifest } from '../electron/engine/manifest';
 import { verifyRegisteredFiles } from '../electron/engine/verify';
 import { CopyPool } from '../electron/engine/pool';
-import { BackupService } from '../electron/engine/service';
+import { BackupService, confirmRenamePublish } from '../electron/engine/service';
 import { assessMedia, identifyMedia, probeMedia, sameMedia } from '../electron/engine/media';
 import { JournalStore, crc32, partFileName } from '../electron/engine/journal';
 import { CASE_INSENSITIVE_PATHS } from '../electron/engine/path-identity';
@@ -332,6 +332,81 @@ async function main(): Promise<void> {
     );
     // 目标端那个文件不得被碰
     assert.equal(await readFile(target, 'a'), 'OLD-OLD', '目标端文件必须原封不动');
+    await cleanupTemp(source, target);
+  });
+
+  await test('M9-6 改名发布后新路径被替换：不得删除旧名（原内容不得失去最后一个链接）', async () => {
+    const source = await makeTemp('bs-m9-6-src-');
+    const target = await makeTemp('bs-m9-6-dst-');
+    const oldPath = path.join(target, 'old.txt');
+    const newPath = path.join(target, 'new.txt');
+    await writeFile(source, 'new.txt', 'ORIGINAL-CONTENT');
+    await writeFile(target, 'old.txt', 'ORIGINAL-CONTENT');
+
+    // 发布前旧名的身份
+    const before = await fs.lstat(oldPath);
+
+    // 模拟「发布完成之后、删除旧名之前」，新路径被外部换成别的文件
+    await fs.writeFile(newPath, 'SOMEONE-ELSE-FILE', 'utf8');
+
+    const verdict = await confirmRenamePublish(
+      { dev: before.dev, ino: before.ino },
+      oldPath,
+      newPath,
+      (p) => fs.readFile(p, 'utf8'),
+    );
+    assert.equal(verdict.ok, false, '新路径被替换时不得确认发布成功');
+    assert.match(verdict.reason ?? '', /保留原文件|未删除旧名/, '必须说明保留原文件');
+
+    // 关键断言：旧名还在，原内容没有失去最后一个链接
+    assert.equal(await fs.readFile(oldPath, 'utf8'), 'ORIGINAL-CONTENT', '旧名必须仍在，原内容不得丢失');
+    await cleanupTemp(source, target);
+  });
+
+  await test('M9-7 改名发布后新路径内容一致：确认通过，旧名才可删除', async () => {
+    const source = await makeTemp('bs-m9-7-src-');
+    const target = await makeTemp('bs-m9-7-dst-');
+    const oldPath = path.join(target, 'old.txt');
+    const newPath = path.join(target, 'new.txt');
+    await writeFile(source, 'new.txt', 'SAME-CONTENT');
+    await writeFile(target, 'old.txt', 'SAME-CONTENT');
+    const before = await fs.lstat(oldPath);
+    // 降级复制语义的发布：新名是另一个实体，但内容相同
+    await fs.writeFile(newPath, 'SAME-CONTENT', 'utf8');
+
+    const verdict = await confirmRenamePublish(
+      { dev: before.dev, ino: before.ino },
+      oldPath,
+      newPath,
+      (p) => fs.readFile(p, 'utf8'),
+    );
+    assert.equal(verdict.ok, true, verdict.reason);
+    await cleanupTemp(source, target);
+  });
+
+  await test('M9-8 改名：早检查之后、发布之前出现同名文件时，排他发布必须拒绝（不得覆盖）', async () => {
+    const source = await makeTemp('bs-m9-8-src-');
+    const target = await makeTemp('bs-m9-8-dst-');
+    await writeFile(source, 'new.txt', 'AAAA');
+    await writeFile(target, 'old.txt', 'AAAA');
+
+    const service = new BackupService(await makeTemp('backup-studio-journal-'), {
+      // 在早检查之后、发布之前抢占目标路径：模拟并发占用
+      onBeforeRenamePublish: async () => {
+        await fs.writeFile(path.join(target, 'new.txt'), 'USER-UNIQUE-DATA', 'utf8');
+      },
+    });
+    await service.plan(source, target, 'copy');
+    await startWithPermit(service, {
+      sourceRoot: source,
+      targetRoot: target,
+      syncMode: 'copy',
+      allowMassDelete: true,
+      resume: true,
+    });
+
+    // 关键断言：用户那份独有内容必须原封不动
+    assert.equal(await readFile(target, 'new.txt'), 'USER-UNIQUE-DATA', '排他发布不得覆盖并发出现的同名文件');
     await cleanupTemp(source, target);
   });
 
