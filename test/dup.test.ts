@@ -7,7 +7,8 @@ import path from 'node:path';
 import { DuplicateFinder, MAX_PREVIEW_GROUPS } from '../electron/engine/dup';
 import { createDuplicateFinder } from '../electron/engine/dup/wiring';
 import { groupNameConflicts } from '../electron/engine/dup/detect';
-import { FULL_HASH_LIMIT_BYTES } from '../electron/engine/dup/hash';
+import { FULL_HASH_LIMIT_BYTES, hashPartialFile } from '../electron/engine/dup/hash';
+import { hashFile } from '../electron/engine/hash';
 import { QuarantineStore, executeAct, isNetworkPath, registryKey } from '../electron/engine/dup/act';
 import { createRunner, registerTempCleanup, trackTempDir } from './harness';
 import { probeFsCapabilitySibling } from './fs-capability';
@@ -865,6 +866,102 @@ async function main(): Promise<void> {
         assert.ok(restored, '隔离区条目应可还原');
         assert.equal(await fs.readFile(victim.absPath, 'utf8'), blob('quarantine-me').toString('utf8'));
       }));
+
+  await test('§11-8 疑似项降级隔离后必须可还原：还原基线是隔离实体的全量哈希', () =>
+    fixture({}, async ({ root, local }) => {
+      // 真实扫描里「疑似重复」只出现在 >256 MiB 的文件上；这里直接构造登记表条目，
+      // 走同一条「疑似项按局部哈希复核 → 降级隔离」路径，避免测试写出 256 MiB 夹具。
+      const content = blob('suspected-quarantine', 256 * 1024);
+      const abs = await put(root, 'a/big.bin', content);
+      const stat = await fs.stat(abs);
+      const partial = (await hashPartialFile(abs, stat.size)).hash;
+      const registry = new Map<string, ActRegistryEntry>([
+        [
+          registryKey(abs, 'g-suspected'),
+          {
+            id: 'e-victim',
+            absPath: abs,
+            relPath: 'a/big.bin',
+            sha256: partial,
+            size: stat.size,
+            dev: String(stat.dev),
+            ino: String(stat.ino),
+            suspected: true,
+            groupId: 'g-suspected',
+            category: 'suspected',
+          },
+        ],
+      ]);
+      const acted = await executeAct({
+        root,
+        items: [
+          {
+            id: 'e-victim',
+            absPath: abs,
+            groupId: 'g-suspected',
+            sha256: partial,
+            size: stat.size,
+            dev: String(stat.dev),
+            ino: String(stat.ino),
+          },
+        ],
+        category: 'suspected',
+        registry,
+        groupMembers: new Map([['g-suspected', ['e-victim', 'e-keeper']]]),
+        quarantineDirectory: path.join(local, 'quarantine'),
+        audit: () => {},
+        trash: async () => {
+          throw new Error('系统回收站不可用');
+        },
+      });
+      assert.equal(acted.deleted, 1);
+      assert.equal(acted.items[0].landedTo, 'quarantine');
+      const quarantineId = acted.items[0].quarantineId;
+      assert.ok(quarantineId, '降级后必须给出隔离区条目 id');
+
+      const store = new QuarantineStore(path.join(local, 'quarantine'));
+      const entries = await store.list();
+      assert.equal(entries.length, 1);
+      // 基线必须是隔离实体本身的全量哈希，而不是扫描阶段的局部哈希：
+      // 拿局部哈希当基线会让完好的副本永远校验不过。
+      assert.notEqual(entries[0].sha256, partial, '登记的不得是扫描阶段的局部哈希');
+      assert.equal(entries[0].sha256, (await hashFile(entries[0].storedPath)).toLowerCase());
+
+      const restored = await store.restore(quarantineId);
+      assert.equal(restored.restored, true, restored.reason);
+      assert.deepEqual(await fs.readFile(abs), content, '还原后字节必须与删除前一致');
+    }));
+
+  await test('历史隔离记录只登记局部哈希：如实说明基线口径不同，不得误报副本已损坏', () =>
+    withTempDir('dup-q-legacy-partial-', async (dir) => {
+      const quarantineDirectory = path.join(dir, 'quarantine');
+      const outside = path.join(dir, 'outside');
+      await fs.mkdir(outside, { recursive: true });
+      const content = blob('legacy-partial', 256 * 1024);
+      const originalPath = path.join(outside, 'restore-me.bin');
+      const entry = fakeQuarantineEntry(quarantineDirectory, originalPath, {
+        id: 'q-legacy-partial',
+        size: content.length,
+      });
+      await fs.mkdir(path.dirname(entry.storedPath), { recursive: true });
+      await fs.writeFile(entry.storedPath, content);
+      // 旧版本把扫描阶段的**首尾局部哈希**原样登记进隔离区
+      entry.sha256 = (await hashPartialFile(entry.storedPath, content.length)).hash;
+      await writeQuarantineIndex(quarantineDirectory, { version: 1, updatedAt: 1, items: [entry] });
+
+      const store = new QuarantineStore(quarantineDirectory);
+      const outcome = await store.restore('q-legacy-partial');
+      assert.equal(outcome.restored, false, '局部哈希基线无法校验完整性，不得放行');
+      assert.match(outcome.reason ?? '', /局部哈希/, '必须说明基线口径不同');
+      assert.doesNotMatch(outcome.reason ?? '', /可能已被替换/, '不得把完好的副本误报成损坏');
+      // 实体与索引记录都保留，用户可手动取回
+      assert.deepEqual(await fs.readFile(entry.storedPath), content);
+      assert.equal((await store.list()).length, 1);
+      // 覆盖开关同样不得绕过
+      const forced = await store.restore('q-legacy-partial', true);
+      assert.equal(forced.restored, false);
+      await assert.rejects(fs.stat(originalPath), { code: 'ENOENT' }, '原路径不得被写入');
+    }));
 
   // ------------------------------------------------ §11-9 删除前二次校验
 

@@ -82,6 +82,12 @@ export interface QuarantineEntry {
   /** 隔离区内的实际存放路径 */
   storedPath: string;
   size: number;
+  /**
+   * 还原基线：**隔离实体本身**的全量 SHA-256。
+   *
+   * 为空表示没有建立基线（落地后读不出哈希，或索引更新失败）：
+   * 还原时必须如实说明「未做内容校验」，不得当成校验通过。
+   */
   sha256: string;
   createdAt: number;
 }
@@ -118,6 +124,13 @@ const ILLEGAL_RESTORE_NETWORK = '隔离区实体路径不得是网络盘 / UNC �
 const ILLEGAL_RESTORE_SELF = '隔离区条目的原路径与存放路径相同（自指条目），已拒绝还原';
 /** 实体内容与登记哈希不一致：实体已被替换 */
 const CONTENT_MISMATCH = '隔离区副本内容校验不通过，可能已被替换，已拒绝还原';
+/**
+ * 历史记录只登记了首尾局部哈希（疑似重复项）：与全量哈希永远不相等。
+ *
+ * 这时**不能**说「副本已损坏」——副本很可能完好，只是基线口径不同。
+ * 如实说明并拒绝还原；隔离实体仍在本机隔离区目录里，用户可以手动取回。
+ */
+const LEGACY_PARTIAL_BASELINE = '该隔离记录只登记了首尾局部哈希（疑似重复项的历史记录），无法校验完整性，已拒绝还原；隔离副本仍在本机隔离区目录，可手动取回';
 /** 旧索引没有登记哈希：跳过内容校验（必须如实说明，不得当成校验通过） */
 const CONTENT_NOT_CHECKED = '未登记哈希，未做内容校验';
 
@@ -334,8 +347,17 @@ export class QuarantineStore {
         } catch (err) {
           return { missing: false, reason: `无法校验隔离区副本内容：${errorText(err)}` };
         }
-        if (actual !== expected) return { missing: false, reason: CONTENT_MISMATCH };
-        return { missing: false, contentChecked: true };
+        if (actual === expected) return { missing: false, contentChecked: true };
+        // 全量对不上时先别急着判「已损坏」：疑似重复项的历史记录登记的是
+        // **首尾局部哈希**，它与全量哈希必然不等。拿局部口径再核一次，
+        // 命中就说明是基线口径不同、而不是实体被替换——两者的处置完全不同。
+        try {
+          const partial = (await hashPartialFile(entry.storedPath, stat.size)).hash.toLowerCase();
+          if (partial === expected) return { missing: false, reason: LEGACY_PARTIAL_BASELINE };
+        } catch {
+          // 局部复核也读不出来：按内容不一致处理（拒绝还原，实体保留）
+        }
+        return { missing: false, reason: CONTENT_MISMATCH };
       }
       return { missing: false };
     } catch (err) {
@@ -356,10 +378,13 @@ export class QuarantineStore {
    * 用户再也找不回来（而且状态还会报成「失败」，与实际不符）。
    * 先登记可以保证：登记失败时文件根本没动，状态诚实。
    */
-  async store(originalPath: string, size: number, sha256: string): Promise<QuarantineEntry> {
+  async store(originalPath: string, size: number): Promise<QuarantineEntry> {
     const id = randomUUID();
     const storedPath = path.join(this.directory, 'files', id, path.basename(originalPath));
-    const entry: QuarantineEntry = { id, originalPath, storedPath, size, sha256, createdAt: Date.now() };
+    // 登记时**不带哈希**：扫描阶段的哈希可能是首尾局部哈希（疑似重复项），
+    // 拿它当还原基线会让完好的副本永远校验不过。
+    // 完整性基线在文件落地之后，由隔离实体本身的全量哈希建立。
+    const entry: QuarantineEntry = { id, originalPath, storedPath, size, sha256: '', createdAt: Date.now() };
     const items = await this.list();
     items.push(entry);
     await this.write(items);
@@ -375,7 +400,23 @@ export class QuarantineStore {
       }
       throw new Error(`移入本机隔离区失败：${errorText(err)}`);
     }
-    return entry;
+    // 落地后建立还原基线：必须是**这份实体**的全量哈希。
+    // 读不出来或索引更新失败时保持「无哈希」：还原会如实说明未做内容校验，
+    // 不会伪造一个对不上的基线。
+    let baseline = '';
+    try {
+      baseline = (await hashFile(storedPath)).toLowerCase();
+    } catch {
+      return entry;
+    }
+    if (!baseline) return entry;
+    const verified: QuarantineEntry = { ...entry, sha256: baseline };
+    try {
+      await this.write(items.map((item) => (item.id === id ? verified : item)));
+    } catch {
+      return entry;
+    }
+    return verified;
   }
 
   /**
@@ -686,7 +727,8 @@ export async function executeAct(options: ActOptions): Promise<DupActResult> {
       await options.trash(item.absPath);
     } catch (err) {
       try {
-        const stored = await quarantine.store(item.absPath, entry.size, entry.sha256);
+        // 隔离区自行建立全量哈希基线；扫描阶段的 entry.sha256 可能是局部哈希，不能当还原基线。
+        const stored = await quarantine.store(item.absPath, entry.size);
         landedTo = 'quarantine';
         quarantineId = stored.id;
         degradedToQuarantine = true;
