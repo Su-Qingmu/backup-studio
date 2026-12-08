@@ -1100,6 +1100,26 @@ async function main() {
     assert.ok(after.versions.some(v => v.kind === 'restore'), '撤回也记入历史');
   }));
 
+  await test('M9-5 历史版本的父目录被删除后仍能恢复', () => fixture({}, async (aut, input) => {
+    // put() 不会建父目录，嵌套路径必须先建目录
+    await fs.mkdir(path.join(input.sourceRoot, 'nested'), { recursive: true });
+    await put(input.sourceRoot, 'nested/file', 'v1');
+    const id = await enable(aut, input); await idle(aut, id);
+    await put(input.sourceRoot, 'nested/file', 'v2');
+    await aut.resume(id); await idle(aut, id);
+    const history = await aut.history(id);
+    const first = history.versions.find(v => v.relPath === 'nested/file' && v.kind === 'add');
+    assert.ok(first, '应有一条新增版本记录');
+
+    // 父目录被删掉（介质重挂载、用户清理、手动整理都会这样）
+    await fs.rm(path.join(input.targetRoot, 'nested'), { recursive: true, force: true });
+    await assert.rejects(fs.stat(path.join(input.targetRoot, 'nested')), { code: 'ENOENT' });
+
+    // 历史对象还在，恢复必须能把目录补回来并写回正确字节
+    await aut.restoreVersion(id, first.id);
+    assert.equal(await get(input.targetRoot, 'nested/file'), 'v1', '恢复内容必须与该版本一致');
+  }));
+
   // —— 历史对象损坏：损坏对象不得换走最后一份完好副本，也不得被当成还原来源 ——
   await test('历史对象损坏时先修复对象，完好副本不丢失且还原内容正确', () => fixture({ syncDeletes: true }, async (aut, input) => {
     await put(input.sourceRoot, 'report.txt', 'AAAA');

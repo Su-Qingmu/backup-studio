@@ -160,6 +160,11 @@ function errorCode(err: unknown): string | undefined {
  * 计划为「源端新增」的文件以「目标不存在」为前提。前提被打破时不得覆盖：
  * 那是用户自己的内容，而且这份内容在目标盘上只有一份。
  */
+/** 路径是否存在（任意类型）。用于「目标此刻是否已被占用」这类前置判断。 */
+async function pathExists(target: string): Promise<boolean> {
+  return fs.lstat(target).then(() => true, () => false);
+}
+
 function stalePlanError(relPath: string): Error {
   return Object.assign(
     new Error(`目标已被占用，计划已过期，请重新扫描后重试：${relPath}`),
@@ -2153,9 +2158,15 @@ export class BackupService extends EventEmitter {
     const from = path.join(targetRoot, action.fromRelPath ?? '');
     const to = path.join(targetRoot, action.relPath);
     try {
+      // 目标端此刻已经存在同名文件：先看一眼就能早失败，不必归档用户文件。
+      // 这只是提前发现——真正的防线在下面的不覆盖发布（检查与发布之间仍有窗口）。
+      if (await pathExists(to)) throw stalePlanError(action.relPath);
+      // 复核计划所依据的两端内容：改名是「纯搬移」，目标端不复制任何字节，
+      // 所以必须确认搬过去的正是规划时看过的那份内容。
+      await this.assertRenameBaseline(action, from);
       await this.transaction!.preserveTarget(from);
       await this.transaction!.preserveTarget(to);
-      await this.commitToTarget(from, to);
+      await this.commitRenameTarget(from, to, action.relPath);
       this.updateAction(action.id, { status: 'done' });
       this.log('success', `改名同步：${action.fromRelPath} → ${action.relPath}`);
     } catch (err) {
@@ -2165,9 +2176,79 @@ export class BackupService extends EventEmitter {
         await this.handleMediaLoss(errorText(err));
         return;
       }
+      if (code === 'PLAN_STALE') {
+        // 计划前提被打破（目标被占用或两端内容已变更）：未覆盖任何东西，
+        // 计入「计划已过期」，如实要求重新扫描。
+        this.stalePlanPaths.add(action.relPath);
+        this.updateAction(action.id, { status: 'failed', error: errorText(err) });
+        this.log('warn', `改名同步已跳过：${action.relPath} — ${errorText(err)}`);
+        return;
+      }
       this.updateAction(action.id, { status: 'failed', error: errorText(err) });
       this.log('error', `改名同步失败：${action.relPath} — ${errorText(err)}`);
     }
+  }
+
+  /**
+   * 复核改名计划所依据的两端内容。
+   *
+   * 改名不复制任何字节，因此它必须保证搬过去的正是规划时看过的那份内容。
+   * 否则预览之后用户改动的文件会被悄悄还原成旧内容，而 verify 还会因为
+   * 「目标与新清单自洽」而报告成功——错误被藏在了自洽的假象里。
+   *
+   * 任一端对不上就按计划过期处理：拒绝旧改名，要求重新扫描。
+   */
+  private async assertRenameBaseline(action: PlanAction, from: string): Promise<void> {
+    const sourceRoot = this.state.sourceRoot;
+    if (!sourceRoot) throw stalePlanError(action.relPath);
+    if (action.sha256) {
+      const actual = await hashFile(path.join(sourceRoot, action.relPath)).catch(() => '');
+      if (actual !== action.sha256.trim().toLowerCase()) {
+        throw Object.assign(
+          new Error(`源端内容在预览后已变更，改名已拒绝，请重新扫描后重试：${action.relPath}`),
+          { code: 'PLAN_STALE' },
+        );
+      }
+    }
+    if (action.fromSha256) {
+      const actual = await hashFile(from).catch(() => '');
+      if (actual !== action.fromSha256.trim().toLowerCase()) {
+        throw Object.assign(
+          new Error(`目标端原文件在预览后已变更，改名已拒绝，请重新扫描后重试：${action.fromRelPath ?? action.relPath}`),
+          { code: 'PLAN_STALE' },
+        );
+      }
+    }
+  }
+
+  /**
+   * 提交改名：发布必须**不覆盖**。
+   *
+   * 改名与「源端新增」同一条契约：目标端此刻必须不存在这个名字。
+   * 预览之后目标端可能出现了同名文件（用户自己的内容），那既不得覆盖，
+   * 也不得在事务收尾时被归档清掉。占用时保留用户文件，报计划失效要求重扫。
+   *
+   * 发布用「不覆盖」语义：优先硬链接（原子，目标已存在就 EEXIST），
+   * 硬链接不可用时退化为独占写入（同样不覆盖）。
+   */
+  private async commitRenameTarget(srcPath: string, destPath: string, relPath: string): Promise<void> {
+    await this.assertTargetWritable();
+    await createDurableDirectory(path.dirname(destPath), path.resolve(this.state.targetRoot));
+    await this.assertTargetWritable();
+    const before = await fs.lstat(srcPath);
+    const occupied = await this.commitWithoutReplace(srcPath, destPath);
+    if (occupied) {
+      // 目标此刻被占用：保留那份文件的原字节，报计划已过期并要求重新扫描。
+      throw stalePlanError(relPath);
+    }
+    // 提交完成：旧名指向的实体已落到新名。只有确认旧名仍是我们搬走的那一个，
+    // 才能删除它——期间若被换成别的文件，那是用户的东西，不能删。
+    const after = await fs.lstat(srcPath).catch(() => undefined);
+    if (after && after.dev === before.dev && after.ino === before.ino) {
+      await fs.unlink(srcPath);
+      await syncDirectory(path.dirname(srcPath));
+    }
+    await syncDirectory(path.dirname(destPath));
   }
 
   private async performDelete(action: PlanAction): Promise<void> {

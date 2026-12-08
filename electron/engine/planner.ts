@@ -251,6 +251,10 @@ export async function buildPlan(input: PlanInput): Promise<PlanResult> {
           dstPath: src.relPath,
           size: src.size,
           status: 'pending',
+          // 两端的内容基线都要记：改名是纯搬移，执行期必须确认
+          // 搬过去的正是规划时看过的那一份。
+          sha256: hash,
+          fromSha256: orphanHashes.get(chosen.relPath),
           note: `由 ${chosen.relPath} 改名，内容一致，无需复制`,
         });
         continue;
@@ -391,6 +395,25 @@ export async function buildPlan(input: PlanInput): Promise<PlanResult> {
   const missingDirs = source.dirs.filter((d) =>
     !targetDirSet.has(CASE_INSENSITIVE_FS ? d.toLowerCase() : d),
   );
+
+  // 类型冲突：源端同名是**目录**、目标端同名是**文件**。
+  //
+  // 这类目标既建不出目录（EEXIST），也无法改名归档（ENOTDIR）——
+  // 与其执行到一半才失败，不如在规划期就给出可操作的结论。
+  // 注意：默认非破坏性模式下目标端那个文件不会被删除，所以这里**不**
+  // 自动处置，只如实告知用户该先移走哪一个。
+  const targetFileKeys = CASE_INSENSITIVE_FS
+    ? new Set([...dstFiles.keys()].map((k) => k.toLowerCase()))
+    : new Set(dstFiles.keys());
+  const typeConflicts = source.dirs.filter((d) =>
+    targetFileKeys.has(CASE_INSENSITIVE_FS ? d.toLowerCase() : d),
+  );
+  if (typeConflicts.length > 0) {
+    throw new Error(
+      `目标端存在同名文件、源端同名是目录，无法同步：${typeConflicts.join('、')}。` +
+      '请先移走目标端的同名文件（或把源端该目录改名）后重新扫描。',
+    );
+  }
 
   const skip = identical.length;
   const important = actions.filter((a) => a.type !== 'skip');

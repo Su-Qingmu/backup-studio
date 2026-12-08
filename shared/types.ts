@@ -53,6 +53,14 @@ export interface PlanAction {
   dstPath?: string;
   /** 改名动作的旧相对路径（目标端原位置） */
   fromRelPath?: string;
+  /**
+   * 改名动作**目标端旧名**的内容哈希（规划期实算）。
+   *
+   * 执行期据此复核：预览之后目标端旧名被改动时必须拒绝改名，
+   * 否则会把用户后来放进去的内容当作「改名结果」搬走，
+   * 而 verify 还会因为「目标与新清单自洽」而报告成功。
+   */
+  fromSha256?: string;
   size: number;
   status: ActionStatus;
   copiedBytes?: number;

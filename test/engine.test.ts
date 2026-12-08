@@ -224,6 +224,117 @@ async function main(): Promise<void> {
     assert.equal(await readFile(target, 'doc/a.txt'), 'payload-unchanged');
   });
 
+  await test('M9-1 改名：预览之后目标端出现同名文件时不得覆盖（保留用户文件并要求重扫）', async () => {
+    const source = await makeTemp('bs-m9-1-src-');
+    const target = await makeTemp('bs-m9-1-dst-');
+    await writeFile(source, 'new.txt', 'AAAA');
+    await writeFile(target, 'old.txt', 'AAAA');
+
+    const plan = await planFor(source, target);
+    assert.equal(plan.summary.rename, 1, '应识别为改名');
+
+    const service = new BackupService(await makeTemp('backup-studio-journal-'));
+    await service.plan(source, target, 'copy');
+
+    // 预览之后用户在目标端放了同名文件（计划已经生成，不会重新规划）
+    await writeFile(target, 'new.txt', 'USER-UNIQUE-DATA');
+
+    await startWithPermit(service, {
+      sourceRoot: source,
+      targetRoot: target,
+      syncMode: 'copy',
+      allowMassDelete: true,
+      resume: true,
+    });
+
+    // 关键断言：用户那份独有内容必须原封不动
+    assert.equal(await readFile(target, 'new.txt'), 'USER-UNIQUE-DATA', '不得覆盖预览之后出现的同名文件');
+    // 旧名也不该被悄悄搬走（改名应当被拒绝）
+    assert.equal(await exists(target, 'old.txt'), true, '改名被拒时旧名必须留在原处');
+    await cleanupTemp(source, target);
+  });
+
+  await test('M9-2 改名：预览之后源端内容变更时必须拒绝（不得报告完成）', async () => {
+    const source = await makeTemp('bs-m9-2-src-');
+    const target = await makeTemp('bs-m9-2-dst-');
+    await writeFile(source, 'new.txt', 'AAAA');
+    await writeFile(target, 'old.txt', 'AAAA');
+
+    const plan = await planFor(source, target);
+    assert.equal(plan.summary.rename, 1, '应识别为改名');
+
+    const service = new BackupService(await makeTemp('backup-studio-journal-'));
+    await service.plan(source, target, 'copy');
+
+    // 预览之后用户改了源端内容（计划已经生成，不会重新规划）
+    await writeFile(source, 'new.txt', 'BBBB');
+
+    await startWithPermit(service, {
+      sourceRoot: source,
+      targetRoot: target,
+      syncMode: 'copy',
+      allowMassDelete: true,
+      resume: true,
+    });
+
+    // 源端变了 → 改名必须被**拒绝**：不得发布改名结果，旧名必须留在原处。
+    // （只断言「没把旧内容写回」是不够的：基线同样满足那条，
+    //  但它照样完成了改名，留下一个与源端不一致的目标。）
+    assert.equal(await exists(target, 'new.txt'), false, '源端变更后不得发布改名结果');
+    assert.equal(await exists(target, 'old.txt'), true, '源端变更后旧名必须留在原处');
+    assert.equal(await readFile(source, 'new.txt'), 'BBBB', '源端必须保持用户改后的内容');
+    await cleanupTemp(source, target);
+  });
+
+  await test('M9-3 改名：预览之后目标端原文件内容变更时必须拒绝', async () => {
+    const source = await makeTemp('bs-m9-3-src-');
+    const target = await makeTemp('bs-m9-3-dst-');
+    await writeFile(source, 'new.txt', 'AAAA');
+    await writeFile(target, 'old.txt', 'AAAA');
+
+    const plan = await planFor(source, target);
+    assert.equal(plan.summary.rename, 1, '应识别为改名');
+
+    const service = new BackupService(await makeTemp('backup-studio-journal-'));
+    await service.plan(source, target, 'copy');
+
+    // 预览之后用户改了目标端旧名的内容（计划已经生成，不会重新规划）
+    await writeFile(target, 'old.txt', 'BBBB');
+
+    await startWithPermit(service, {
+      sourceRoot: source,
+      targetRoot: target,
+      syncMode: 'copy',
+      allowMassDelete: true,
+      resume: true,
+    });
+
+    // 被拒绝后不得把用户改过的内容当成改名结果发布出去
+    assert.equal(await exists(target, 'new.txt'), false, '改名被拒时不得发布新名');
+    assert.equal(await readFile(target, 'old.txt'), 'BBBB', '目标端原文件必须保持用户改后的内容');
+    await cleanupTemp(source, target);
+  });
+
+  await test('M9-4 源端目录与目标端同名文件冲突：必须在任何写入前明确报出', async () => {
+    const source = await makeTemp('bs-m9-4-src-');
+    const target = await makeTemp('bs-m9-4-dst-');
+    await writeFile(source, 'a/x.txt', 'NEW');
+    await writeFile(target, 'a', 'OLD-OLD');
+
+    // 规划期就必须给出可操作结论，而不是执行到一半才失败
+    await assert.rejects(
+      () => planFor(source, target),
+      (err: Error) => {
+        assert.match(err.message, /同名文件/, '必须说明目标端同名文件冲突');
+        assert.match(err.message, /重新扫描|移走|改名/, '必须给出可操作的下一步');
+        return true;
+      },
+    );
+    // 目标端那个文件不得被碰
+    assert.equal(await readFile(target, 'a'), 'OLD-OLD', '目标端文件必须原封不动');
+    await cleanupTemp(source, target);
+  });
+
   await test('内容变更：判定为更新并覆盖写入', async () => {
     const source = await makeTemp('bs-src-');
     const target = await makeTemp('bs-dst-');
