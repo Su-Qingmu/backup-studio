@@ -874,6 +874,12 @@ export class AutoSync implements AutoSyncApi {
       const fresh = await statMaybe(dest);
       if ((fresh && stamp(fresh)) !== (live && stamp(live))) throw fault('CONFLICT', '备份文件在对账后被修改');
     };
+    // 目标父目录可能已被删除（介质重挂载、用户清理、手动整理）。
+    // 历史对象还在、版本记录还在，却因为临时件写不进去而恢复不了——
+    // 那是纯粹的恢复路径失效，必须先把目录补回来。
+    // 补建发生在边界校验、介质复核与写入许可之后，且路径已过 safePath。
+    await gate();
+    await fs.mkdir(path.dirname(dest), { recursive: true });
     const hash = await copyAtomic(source, dest, part, 0, gate, verifyDest);
     st.index[keyFor(version.relPath)] = { rel: version.relPath, target: stamp(await fs.lstat(dest)), hash, size: version.size, restored: true };
     await this.recordChange(st, ledger, gate, { relPath: version.relPath, kind: 'restore', hash, size: version.size }, commitId);

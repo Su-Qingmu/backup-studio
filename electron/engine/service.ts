@@ -160,6 +160,49 @@ function errorCode(err: unknown): string | undefined {
  * 计划为「源端新增」的文件以「目标不存在」为前提。前提被打破时不得覆盖：
  * 那是用户自己的内容，而且这份内容在目标盘上只有一份。
  */
+/** 路径是否存在（任意类型）。用于「目标此刻是否已被占用」这类前置判断。 */
+async function pathExists(target: string): Promise<boolean> {
+  return fs.lstat(target).then(() => true, () => false);
+}
+
+/**
+ * 改名发布后的收尾确认：新名是否仍是原内容、旧名是否仍是原实体。
+ *
+ * 单独导出以便直接验证：这里的判断一旦出错，删掉旧名就会让原内容失去最后一个链接。
+ *
+ * 两个条件都必须成立才允许删除旧名：
+ *  1. 旧名仍指向发布前那一个实体（期间没被换成别的文件）；
+ *  2. 新名指向的内容确实等于原内容（期间没被换成别的文件）。
+ *
+ * 硬链接发布时新旧名是同一实体，身份即可证明；降级复制发布时新名是另一个实体，
+ * 必须按**内容**确认。
+ *
+ * 任一条件不成立就返回 ok=false：调用方必须保留旧名并如实报失败，
+ * 宁可让目标端多留一份旧名，也不能让原内容失去最后一个链接。
+ */
+export async function confirmRenamePublish(
+  before: { dev: number; ino: number },
+  srcPath: string,
+  destPath: string,
+  hash: (filePath: string) => Promise<string>,
+): Promise<{ ok: boolean; reason?: string }> {
+  const oldStill = await fs.lstat(srcPath).catch(() => undefined);
+  if (!oldStill || oldStill.dev !== before.dev || oldStill.ino !== before.ino) {
+    return { ok: false, reason: '改名发布期间目标端原文件已被替换，已保留原文件，未删除旧名' };
+  }
+  const published = await fs.lstat(destPath).catch(() => undefined);
+  const sameEntity = published !== undefined
+    && published.dev === before.dev && published.ino === before.ino;
+  if (sameEntity) return { ok: true };
+  // 不是同一实体（降级复制发布，或新名在发布后被外部换过）：必须按内容确认。
+  const expected = await hash(srcPath).catch(() => '');
+  const actual = await hash(destPath).catch(() => '');
+  if (!expected || expected !== actual) {
+    return { ok: false, reason: '改名发布期间新路径内容已被替换，已保留原文件，未删除旧名' };
+  }
+  return { ok: true };
+}
+
 function stalePlanError(relPath: string): Error {
   return Object.assign(
     new Error(`目标已被占用，计划已过期，请重新扫描后重试：${relPath}`),
@@ -411,9 +454,22 @@ export class BackupService extends EventEmitter {
   private copiedBytes = 0;
   private totalBytes = 0;
   private startedAt = 0;
+  /** 测试钩子（见构造器说明）；生产路径为 undefined */
+  private readonly onBeforeRenamePublish?: (relPath: string) => Promise<void>;
 
-  constructor(userDataDir: string, options: { recycleMaxBytes?: number } = {}) {
+  constructor(userDataDir: string, options: {
+    recycleMaxBytes?: number;
+    /**
+     * 测试钩子：在「目标已存在」早检查之后、真正发布之前触发一次。
+     *
+     * 存在的唯一理由：把「早检查」与「排他发布」之间的 TOCTOU 窗口做成
+     * **可确定触发**的，从而证明排他发布这一层真的在拦，而不是只有早检查在拦。
+     * 生产路径不传这个钩子，行为完全不变。
+     */
+    onBeforeRenamePublish?: (relPath: string) => Promise<void>;
+  } = {}) {
     super();
+    this.onBeforeRenamePublish = options.onBeforeRenamePublish;
     this.recycleMaxBytes = options.recycleMaxBytes ?? DEFAULT_RECYCLE_MAX_BYTES;
     if (!Number.isSafeInteger(this.recycleMaxBytes) || this.recycleMaxBytes < 0) throw new Error('回收站容量上限无效');
     this.journal = new JournalStore(userDataDir);
@@ -1675,7 +1731,7 @@ export class BackupService extends EventEmitter {
       if (directoryFailures) reasons.push(`${directoryFailures} 个目录创建失败`);
       if (plan.hashErrors.length) reasons.push(`${plan.hashErrors.length} 个文件规划期读取失败`);
       if (this.stalePlanPaths.size) {
-        reasons.push(`计划已过期：${this.stalePlanPaths.size} 个文件的目标已被占用（未覆盖），请重新扫描后重试`);
+        reasons.push(`计划已过期：${this.stalePlanPaths.size} 个文件的目标已被占用或内容已变更（未覆盖），请重新扫描后重试`);
       }
       // 「保留」是正常结果（status 为 skipped），不算前置操作未完成。
       if (actions.some((a) => a.type !== 'delete' && a.type !== 'retain' && a.status !== 'done')) {
@@ -2153,9 +2209,17 @@ export class BackupService extends EventEmitter {
     const from = path.join(targetRoot, action.fromRelPath ?? '');
     const to = path.join(targetRoot, action.relPath);
     try {
+      // 目标端此刻已经存在同名文件：先看一眼就能早失败，不必归档用户文件。
+      // 这只是提前发现——真正的防线在下面的不覆盖发布（检查与发布之间仍有窗口）。
+      if (await pathExists(to)) throw stalePlanError(action.relPath);
+      // 测试钩子：只用于在早检查之后、发布之前制造并发占用。
+      await this.onBeforeRenamePublish?.(action.relPath);
+      // 复核计划所依据的两端内容：改名是「纯搬移」，目标端不复制任何字节，
+      // 所以必须确认搬过去的正是规划时看过的那份内容。
+      await this.assertRenameBaseline(action, from);
       await this.transaction!.preserveTarget(from);
       await this.transaction!.preserveTarget(to);
-      await this.commitToTarget(from, to);
+      await this.commitRenameTarget(from, to, action.relPath);
       this.updateAction(action.id, { status: 'done' });
       this.log('success', `改名同步：${action.fromRelPath} → ${action.relPath}`);
     } catch (err) {
@@ -2165,9 +2229,82 @@ export class BackupService extends EventEmitter {
         await this.handleMediaLoss(errorText(err));
         return;
       }
+      if (code === 'PLAN_STALE') {
+        // 计划前提被打破（目标被占用或两端内容已变更）：未覆盖任何东西，
+        // 计入「计划已过期」，如实要求重新扫描。
+        this.stalePlanPaths.add(action.relPath);
+        this.updateAction(action.id, { status: 'failed', error: errorText(err) });
+        this.log('warn', `改名同步已跳过：${action.relPath} — ${errorText(err)}`);
+        return;
+      }
       this.updateAction(action.id, { status: 'failed', error: errorText(err) });
       this.log('error', `改名同步失败：${action.relPath} — ${errorText(err)}`);
     }
+  }
+
+  /**
+   * 复核改名计划所依据的两端内容。
+   *
+   * 改名不复制任何字节，因此它必须保证搬过去的正是规划时看过的那份内容。
+   * 否则预览之后用户改动的文件会被悄悄还原成旧内容，而 verify 还会因为
+   * 「目标与新清单自洽」而报告成功——错误被藏在了自洽的假象里。
+   *
+   * 任一端对不上就按计划过期处理：拒绝旧改名，要求重新扫描。
+   */
+  private async assertRenameBaseline(action: PlanAction, from: string): Promise<void> {
+    const sourceRoot = this.state.sourceRoot;
+    if (!sourceRoot) throw stalePlanError(action.relPath);
+    if (action.sha256) {
+      const actual = await hashFile(path.join(sourceRoot, action.relPath)).catch(() => '');
+      if (actual !== action.sha256.trim().toLowerCase()) {
+        throw Object.assign(
+          new Error(`源端内容在预览后已变更，改名已拒绝，请重新扫描后重试：${action.relPath}`),
+          { code: 'PLAN_STALE' },
+        );
+      }
+    }
+    if (action.fromSha256) {
+      const actual = await hashFile(from).catch(() => '');
+      if (actual !== action.fromSha256.trim().toLowerCase()) {
+        throw Object.assign(
+          new Error(`目标端原文件在预览后已变更，改名已拒绝，请重新扫描后重试：${action.fromRelPath ?? action.relPath}`),
+          { code: 'PLAN_STALE' },
+        );
+      }
+    }
+  }
+
+  /**
+   * 提交改名：发布必须**不覆盖**。
+   *
+   * 改名与「源端新增」同一条契约：目标端此刻必须不存在这个名字。
+   * 预览之后目标端可能出现了同名文件（用户自己的内容），那既不得覆盖，
+   * 也不得在事务收尾时被归档清掉。占用时保留用户文件，报计划失效要求重扫。
+   *
+   * 发布用「不覆盖」语义：优先硬链接（原子，目标已存在就 EEXIST），
+   * 硬链接不可用时退化为独占写入（同样不覆盖）。
+   */
+  private async commitRenameTarget(srcPath: string, destPath: string, relPath: string): Promise<void> {
+    await this.assertTargetWritable();
+    await createDurableDirectory(path.dirname(destPath), path.resolve(this.state.targetRoot));
+    await this.assertTargetWritable();
+    const before = await fs.lstat(srcPath);
+    const occupied = await this.commitWithoutReplace(srcPath, destPath);
+    if (occupied) {
+      // 目标此刻被占用：保留那份文件的原字节，报计划已过期并要求重新扫描。
+      throw stalePlanError(relPath);
+    }
+    // 提交完成：旧名指向的实体已落到新名。删除旧名前必须确认：
+    //   1. 旧名仍指向原实体；2. 新名仍装着原内容。
+    // 否则删掉旧名就会让原内容失去最后一个链接——目标端那份是别人的文件，
+    // 旧名是用户唯一的原件，而原件被删了就是真丢数据。
+    const confirmed = await confirmRenamePublish(before, srcPath, destPath, hashFile);
+    if (!confirmed.ok) {
+      throw new Error(confirmed.reason ?? '改名发布后无法确认内容一致，已保留原文件，未删除旧名');
+    }
+    await fs.unlink(srcPath);
+    await syncDirectory(path.dirname(srcPath));
+    await syncDirectory(path.dirname(destPath));
   }
 
   private async performDelete(action: PlanAction): Promise<void> {

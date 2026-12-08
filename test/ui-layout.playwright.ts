@@ -268,6 +268,10 @@ const CHECK_PLAN = String.raw`
   return plan && document.querySelectorAll('.metric').length > 0;
 }`;
 
+/** 启动骨架已被 React 挂载后移除 */
+const CHECK_BOOT_REMOVED = String.raw`
+() => !document.getElementById('boot')`;
+
 /**
  * 轮询等待某个浏览器端条件成立。
  *
@@ -341,6 +345,8 @@ async function main(): Promise<void> {
 
     await test('应用加载：无脚本错误，启动骨架已移除', async () => {
       assert.deepEqual(pageErrors, [], '页面不应有未捕获的脚本错误');
+      // 骨架由 React 挂载后异步移除：等可观测状态，别用「刚好已经移除」赌时序。
+      await waitUntil(page, CHECK_BOOT_REMOVED, undefined, 15000, '启动骨架未被移除');
       assert.equal(await page.locator('#boot').count(), 0, '启动骨架必须被移除');
     });
 
