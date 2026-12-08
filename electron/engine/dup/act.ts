@@ -61,6 +61,13 @@ export interface ActOptions {
   trash?: (absPath: string) => Promise<void>;
   /** 本机隔离区目录 */
   quarantineDirectory: string;
+  /**
+   * 隔离区存储实例（可选）。
+   *
+   * 默认按 quarantineDirectory 自建；测试可注入带故障接缝的实例，
+   * 确定性地触发移动失败、哈希失败等分支，而不用依赖 chmod 或只读位。
+   */
+  quarantineStore?: QuarantineStore;
   /** 抑制判定：内容哈希被抑制时不得删除 */
   isSuppressed?: (sha256: string) => boolean;
   /**
@@ -133,6 +140,29 @@ const CONTENT_MISMATCH = '隔离区副本内容校验不通过，可能已被替
 const LEGACY_PARTIAL_BASELINE = '该隔离记录只登记了首尾局部哈希（疑似重复项的历史记录），无法校验完整性，已拒绝还原；隔离副本仍在本机隔离区目录，可手动取回';
 /** 旧索引没有登记哈希：跳过内容校验（必须如实说明，不得当成校验通过） */
 const CONTENT_NOT_CHECKED = '未登记哈希，未做内容校验';
+
+/**
+ * 文件移动失败。
+ *
+ * `copied` 区分两种后果完全不同的失败：
+ * - false：什么都没成功——源文件仍在原处，目标侧没有可用副本；
+ * - true：**目标侧已经有完整副本**（覆盖写入已完成，或跨卷复制已完成），
+ *   只是源侧的清理没做完。
+ *
+ * 后一种情况**绝不能回滚索引登记**：回滚会让这份副本失去记录，
+ * 变成用户无法从隔离区清单还原的孤儿文件——那才是真正的数据丢失。
+ */
+export class QuarantineMoveError extends Error {
+  readonly copied: boolean;
+  /** copied=true 时：副本已就位并已登记的条目（上层必须把它交给用户） */
+  readonly entry?: QuarantineEntry;
+  constructor(message: string, copied: boolean, entry?: QuarantineEntry) {
+    super(message);
+    this.name = 'QuarantineMoveError';
+    this.copied = copied;
+    this.entry = entry;
+  }
+}
 
 export class QuarantineIndexError extends Error {
   readonly code: QuarantineErrorCode;
@@ -213,25 +243,55 @@ export function registryKey(absPath: string, groupId: string): string {
  * 默认**不覆盖**已有目标：静默覆盖会毁掉用户放在那里的新文件。
  * 只有用户显式确认覆盖时才允许。
  */
-async function moveFile(source: string, destination: string, overwrite = false): Promise<void> {
+async function moveFileWith(
+  ops: QuarantineFileOps,
+  source: string,
+  destination: string,
+  overwrite = false,
+): Promise<void> {
   await fs.mkdir(path.dirname(destination), { recursive: true });
   if (overwrite) {
-    // 覆盖场景：先复制覆盖、再删源。
-    // 不能「先删目标再改名」——改名失败时目标与源会同时消失，两头都没了。
-    await fs.copyFile(source, destination, 0);
+    // 覆盖场景：先复制到临时文件、再原子替换目标，最后删源。
+    //
+    // 为什么不能直接 copyFile 覆盖目标：copyFile 会先把目标**截断**再写。
+    // 一旦写入中途失败（磁盘满、权限撤销），用户原路径上的文件就此损坏，
+    // 而正确内容还在隔离区里——两份都没了。临时文件方案保证失败时目标原封不动，
+    // 隔离实体也仍在，可重试。
+    const temp = `${destination}.restore-tmp-${randomUUID()}`;
     try {
-      await fs.unlink(source);
+      await ops.copy(source, temp, true);
+      // 原子替换目标：rename 在 POSIX 与 Windows 上都会替换已存在的文件。
+      await ops.rename(temp, destination);
     } catch (err) {
-      throw new Error(`已覆盖写入目标，但清理隔离区副本失败：${errorText(err)}`);
+      await ops.unlink(temp).catch(() => {});
+      throw new QuarantineMoveError(`覆盖写入目标失败：${errorText(err)}`, false);
+    }
+    try {
+      await ops.unlink(source);
+    } catch (err) {
+      // 内容**已经写回**目标，只是源侧副本没清掉：copied=true。
+      throw new QuarantineMoveError(`已覆盖写入目标，但清理隔离区副本失败：${errorText(err)}`, true);
     }
     return;
   }
   try {
-    await fs.rename(source, destination);
+    await ops.rename(source, destination);
   } catch (err) {
-    if (errorCode(err) !== 'EXDEV') throw err;
-    await fs.copyFile(source, destination, fsConstants.COPYFILE_EXCL);
-    await fs.unlink(source);
+    if (errorCode(err) !== 'EXDEV') throw new QuarantineMoveError(`移动失败：${errorText(err)}`, false);
+    try {
+      await ops.copy(source, destination, true);
+    } catch (copyErr) {
+      // 复制失败可能留下半截文件：删掉它，别留一个假装完整的残骸。
+      await ops.unlink(destination).catch(() => {});
+      throw new QuarantineMoveError(`跨卷复制失败：${errorText(copyErr)}`, false);
+    }
+    try {
+      await ops.unlink(source);
+    } catch (unlinkErr) {
+      // 副本已在目标侧、源还在：copied=true。上层据此**保留登记**，
+      // 不得走统一回滚路径——回滚会让这份副本失去索引，变成无人认领的孤儿。
+      throw new QuarantineMoveError(`跨卷复制已完成，但删除源文件失败：${errorText(unlinkErr)}`, true);
+    }
   }
 }
 
@@ -249,10 +309,43 @@ async function moveFile(source: string, destination: string, overwrite = false):
  */
 export type QuarantineIndexWriter = (filePath: string, data: unknown) => Promise<void>;
 
+/**
+ * 隔离区的文件系统操作接缝。
+ *
+ * 存在的唯一理由：让「移动失败」「复制失败」「源删除失败」「哈希失败」
+ * 这些分支能被**确定性地**触发。早期测试靠 chmod、只读位、ACL 模拟权限拒绝，
+ * 但那三种权限模型在 POSIX / Windows / macOS 上互不等价，同一用例在不同平台
+ * 时而通过时而失败，甚至根本没走到失败分支却被算成通过。
+ *
+ * 默认实现就是生产行为；测试只替换单个动作，不替换整条链路。
+ */
+export interface QuarantineFileOps {
+  /** 原子改名：同卷移动；覆盖时用于把临时文件换成目标 */
+  rename: (from: string, to: string) => Promise<void>;
+  /** 复制文件；exclusive=true 时目标已存在即失败 */
+  copy: (source: string, destination: string, exclusive: boolean) => Promise<void>;
+  /** 删除文件 */
+  unlink: (filePath: string) => Promise<void>;
+  /** 全量 SHA-256 */
+  hash: (filePath: string) => Promise<string>;
+  /** 首尾局部 SHA-256（与扫描侧疑似项口径一致） */
+  hashPartial: (filePath: string, size: number) => Promise<string>;
+}
+
+export const defaultQuarantineFileOps: QuarantineFileOps = {
+  rename: (from, to) => fs.rename(from, to),
+  copy: (source, destination, exclusive) =>
+    fs.copyFile(source, destination, exclusive ? fsConstants.COPYFILE_EXCL : 0),
+  unlink: (filePath) => fs.unlink(filePath),
+  hash: (filePath) => hashFile(filePath),
+  hashPartial: async (filePath, size) => (await hashPartialFile(filePath, size)).hash,
+};
+
 export class QuarantineStore {
   constructor(
     readonly directory: string,
     private readonly writeIndex: QuarantineIndexWriter = writeJsonAtomic,
+    readonly fileOps: QuarantineFileOps = defaultQuarantineFileOps,
   ) {}
 
   private get file(): string {
@@ -389,9 +482,19 @@ export class QuarantineStore {
     items.push(entry);
     await this.write(items);
     try {
-      await moveFile(originalPath, storedPath);
+      await moveFileWith(this.fileOps, originalPath, storedPath, false);
     } catch (err) {
-      // 移动失败：回滚登记，文件仍在原处，用户的数据没有被动过
+      // 副本是否已就位，以**磁盘事实**为准，不只看错误类型：
+      // 目标侧已经有完整文件却按「完全失败」处理，这��副本就会变成无人认领的孤儿。
+      const copied = err instanceof QuarantineMoveError && err.copied
+        ? true
+        : await this.entityLanded(storedPath, size);
+      if (copied) {
+        // 副本已在隔离区、源文件仍在原处：**保留登记**。
+        // 回滚登记会让这份完好的副本变成无法从清单还原的孤儿——那才是真正的数据丢失。
+        throw new QuarantineMoveError(errorText(err), true, entry);
+      }
+      // 完全没成功：源文件还在原处，回滚登记，状态诚实。
       try {
         await this.write(items.filter((item) => item.id !== id));
       } catch {
@@ -405,7 +508,7 @@ export class QuarantineStore {
     // 不会伪造一个对不上的基线。
     let baseline = '';
     try {
-      baseline = (await hashFile(storedPath)).toLowerCase();
+      baseline = (await this.fileOps.hash(storedPath)).toLowerCase();
     } catch {
       return entry;
     }
@@ -461,8 +564,20 @@ export class QuarantineStore {
       const verified = await this.checkStored(entry, { verifyContent: true });
       if (verified.reason) return { restored: false, reason: verified.reason };
       contentSkipped = verified.contentSkipped === true;
-      await moveFile(entry.storedPath, entry.originalPath, overwrite);
+      await moveFileWith(this.fileOps, entry.storedPath, entry.originalPath, overwrite);
     } catch (err) {
+      // 内容是否已写回，同样以磁盘事实为准：
+      // 报成「还原失败」会让用户以为文件还在隔离区，甚至反复重试。
+      const landed = err instanceof QuarantineMoveError && err.copied
+        ? true
+        : await this.targetLanded(entry.originalPath, entry.size);
+      if (landed) {
+        return {
+          restored: true,
+          path: entry.originalPath,
+          reason: `文件已还原，但隔离区副本清理失败（副本仍保留在隔离区）：${errorText(err)}`,
+        };
+      }
       return { restored: false, reason: `还原失败：${errorText(err)}` };
     }
     try {
@@ -476,6 +591,88 @@ export class QuarantineStore {
     }
     return { restored: true, path: entry.originalPath };
   }
+
+  /**
+   * 磁盘事实：隔离实体是否已经落到目标侧且大小完整。
+   *
+   * 用于「移动报错时副本是否已就位」的判定——**信任磁盘，不信任错误类型**。
+   */
+  private async entityLanded(storedPath: string, size: number): Promise<boolean> {
+    try {
+      const stat = await fs.lstat(storedPath);
+      return stat.isFile() && stat.size === size;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * 磁盘事实：原路径是否已经拿到完整内容。
+   *
+   * 覆盖还原时目标可能原本就存在，因此只在**移动失败**的分支里调用；
+   * 调用前已确认过目标未被占用或用户显式要求覆盖。
+   */
+  private async targetLanded(originalPath: string, size: number): Promise<boolean> {
+    try {
+      const stat = await fs.lstat(originalPath);
+      return stat.isFile() && stat.size === size;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * 撤销一次隔离：把实体移回原路径，并从索引里销账。
+   *
+   * 用于「文件在隔离过程中被替换」这类情况：被移走的那份并不是扫描时
+   * 复核过的那份，不该被当作本次删除的结果扣在隔离区里，更不该被删掉。
+   *
+   * 原路径已被占用时**不覆盖**用户的文件：实体留在隔离区并如实说明，
+   * 由用户决定怎么处理——宁可多留一份，也不覆盖用户刚放进去的内容。
+   */
+  async rollback(entry: QuarantineEntry): Promise<{ returned: boolean; reason?: string }> {
+    try {
+      const occupied = await fs.lstat(entry.originalPath).then(() => true, () => false);
+      if (occupied) return { returned: false, reason: '原路径已被占用，实体保留在隔离区' };
+      await moveFileWith(this.fileOps, entry.storedPath, entry.originalPath, false);
+    } catch (err) {
+      return { returned: false, reason: `移回原路径失败：${errorText(err)}；实体保留在隔离区` };
+    }
+    try {
+      const items = await this.list();
+      await this.write(items.filter((item) => item.id !== entry.id));
+    } catch {
+      return { returned: true, reason: '已移回原路径，但隔离区索引更新失败，该条目可能仍显示在清单中' };
+    }
+    return { returned: true };
+  }
+
+  /**
+   * 用外部基线（扫描期哈希）复核隔离实体是否仍是复核过的那一份。
+   *
+   * 删除前的复核与真正的移动之间存在时间窗：文件可能在这段时间被换成
+   * 同尺寸的其它内容。移动后按扫描期口径再复核一次，才敢说
+   * 「隔离的确实是扫描时那份」。
+   *
+   * - match：与扫描期基线一致；
+   * - mismatch：实体已被替换，调用方应把它移回原路径并放弃本次删除；
+   * - unknown：实体没有基线（哈希读取失败），无法判断——**不得当成一致**。
+   */
+  async verifyAgainst(
+    entry: QuarantineEntry,
+    expected: { sha256: string; partial: boolean },
+  ): Promise<'match' | 'mismatch' | 'unknown'> {
+    const want = expected.sha256.trim().toLowerCase();
+    if (!want) return 'unknown';
+    try {
+      const actual = expected.partial
+        ? (await this.fileOps.hashPartial(entry.storedPath, entry.size)).toLowerCase()
+        : (await this.fileOps.hash(entry.storedPath)).toLowerCase();
+      return actual === want ? 'match' : 'mismatch';
+    } catch {
+      return 'unknown';
+    }
+  }
 }
 
 /**
@@ -488,7 +685,7 @@ export class QuarantineStore {
  * - `failed`：落地失败等真实错误。
  */
 export async function executeAct(options: ActOptions): Promise<DupActResult> {
-  const quarantine = new QuarantineStore(options.quarantineDirectory);
+  const quarantine = options.quarantineStore ?? new QuarantineStore(options.quarantineDirectory);
   const items: DupActResult['items'] = [];
   let deleted = 0;
   let skipped = 0;
@@ -722,6 +919,8 @@ export async function executeAct(options: ActOptions): Promise<DupActResult> {
     // ---- 落地：系统回收站，失败则降级到本机隔离区（FR-08）----
     let landedTo: 'system-trash' | 'quarantine' = 'system-trash';
     let quarantineId: string | undefined;
+    // 基线是否缺失：隔离成功但没能建立完整性基线时必须如实标注。
+    let baselineMissing = false;
     try {
       if (!options.trash) throw new Error('未配置回收站落地能力');
       await options.trash(item.absPath);
@@ -729,10 +928,50 @@ export async function executeAct(options: ActOptions): Promise<DupActResult> {
       try {
         // 隔离区自行建立全量哈希基线；扫描阶段的 entry.sha256 可能是局部哈希，不能当还原基线。
         const stored = await quarantine.store(item.absPath, entry.size);
+        // 复核：隔离区里的实体必须仍是扫描期复核过的那一份。
+        // 复核与移动之间有时间窗，文件可能在这段时间被换成同尺寸的其它内容。
+        // 确定项直接比隔离基线（本身就是全量，零额外 I/O）；
+        // 疑似项的扫描期基线是局部哈希，需按同一口径再复核一次（只读头尾窗口）。
+        const verdict = entry.suspected
+          ? await quarantine.verifyAgainst(stored, { sha256: entry.sha256, partial: true })
+          : stored.sha256
+            ? (stored.sha256 === entry.sha256.trim().toLowerCase() ? 'match' : 'mismatch')
+            : 'unknown';
+        if (verdict === 'mismatch') {
+          // 被移走的不是用户要删的那份：移回原路径，放弃本次删除。
+          const rb = await quarantine.rollback(stored);
+          const reason = rb.returned
+            ? '扫描后已变更（隔离过程中文件被替换），已移回原处，已跳过'
+            : `扫描后已变更（隔离过程中文件被替换），未删除；实体保留在隔离区：${stored.storedPath}${rb.reason ? `（${rb.reason}）` : ''}`;
+          items.push({ id: item.id, absPath: item.absPath, outcome: 'skipped-changed', reason });
+          audit({ at: Date.now(), action: '删除跳过', path: item.absPath, relPath: entry.relPath, groupId: entry.groupId, outcome: 'skipped', reason });
+          skipped++;
+          continue;
+        }
         landedTo = 'quarantine';
         quarantineId = stored.id;
         degradedToQuarantine = true;
+        // 基线缺失时必须如实说明：这次隔离**没有**建立完整性基线，
+        // 将来还原时不会做内容校验，不能让用户以为它被校验过。
+        baselineMissing = !stored.sha256;
       } catch (quarantineError) {
+        if (quarantineError instanceof QuarantineMoveError && quarantineError.copied && quarantineError.entry) {
+          // 隔离副本已经就位并已登记，只是源文件没能删掉：这是**部分完成**，
+          // 不是「隔离失败」。如实说明，并把隔离条目 id 交给用户，
+          // 否则这份副本就成了无人认领的孤儿。
+          const reason = `隔离副本已保存但源文件删除失败：${quarantineError.message}；源文件仍在原处，请手动处理`;
+          items.push({
+            id: item.id,
+            absPath: item.absPath,
+            outcome: 'failed',
+            reason,
+            landedTo: 'quarantine',
+            quarantineId: quarantineError.entry.id,
+          });
+          audit({ at: Date.now(), action: '删除失败', path: item.absPath, relPath: entry.relPath, groupId: entry.groupId, outcome: 'failed', reason });
+          failed++;
+          continue;
+        }
         const reason = `删除失败：${errorText(err)}；降级到本机隔离区也失败：${errorText(quarantineError)}`;
         items.push({ id: item.id, absPath: item.absPath, outcome: 'failed', reason });
         audit({ at: Date.now(), action: '删除失败', path: item.absPath, relPath: entry.relPath, groupId: entry.groupId, outcome: 'failed', reason });
@@ -753,7 +992,11 @@ export async function executeAct(options: ActOptions): Promise<DupActResult> {
       id: item.id,
       absPath: item.absPath,
       outcome: 'deleted',
-      reason: landedTo === 'quarantine' ? '已移入本机隔离区（系统回收站不可用），可还原' : '已移入系统回收站',
+      reason: landedTo === 'quarantine'
+        ? (baselineMissing
+            ? '已移入本机隔离区（系统回收站不可用），可还原；未能建立完整性基线，本次还原将不做内容校验'
+            : '已移入本机隔离区（系统回收站不可用），可还原')
+        : '已移入系统回收站',
       landedTo,
       quarantineId,
     });
