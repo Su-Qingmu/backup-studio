@@ -7,8 +7,16 @@ import path from 'node:path';
 import { DuplicateFinder, MAX_PREVIEW_GROUPS } from '../electron/engine/dup';
 import { createDuplicateFinder } from '../electron/engine/dup/wiring';
 import { groupNameConflicts } from '../electron/engine/dup/detect';
-import { FULL_HASH_LIMIT_BYTES } from '../electron/engine/dup/hash';
-import { QuarantineStore, executeAct, isNetworkPath, registryKey } from '../electron/engine/dup/act';
+import { FULL_HASH_LIMIT_BYTES, hashPartialFile } from '../electron/engine/dup/hash';
+import { hashFile } from '../electron/engine/hash';
+import {
+  QuarantineStore,
+  defaultQuarantineFileOps,
+  executeAct,
+  isNetworkPath,
+  registryKey,
+} from '../electron/engine/dup/act';
+import type { QuarantineFileOps } from '../electron/engine/dup/act';
 import { createRunner, registerTempCleanup, trackTempDir } from './harness';
 import { probeFsCapabilitySibling } from './fs-capability';
 import type { ActRegistryEntry, QuarantineEntry, QuarantineErrorCode } from '../electron/engine/dup/act';
@@ -432,6 +440,21 @@ async function withTempDir(prefix: string, fn: (dir: string) => Promise<void>): 
   } finally {
     await fs.rm(dir, { recursive: true, force: true });
   }
+}
+
+/**
+ * 构造一个只替换单个动作的隔离区 store。
+ *
+ * 故障注入必须**确定**：不依赖 chmod、只读位、ACL 或任何平台权限模型，
+ * 那三种在 POSIX / Windows / macOS 上互不等价，同一用例在不同平台
+ * 时而通过时而失败，甚至根本没走到失败分支却被算成通过。
+ */
+function faultyQuarantineStore(
+  dir: string,
+  overrides: Partial<QuarantineFileOps>,
+  writeIndex?: (filePath: string, data: unknown) => Promise<void>,
+): QuarantineStore {
+  return new QuarantineStore(dir, writeIndex, { ...defaultQuarantineFileOps, ...overrides });
 }
 
 /** 断言某个 Promise 以指定的隔离区错误码失败（可顺带校验消息） */
@@ -865,6 +888,102 @@ async function main(): Promise<void> {
         assert.ok(restored, '隔离区条目应可还原');
         assert.equal(await fs.readFile(victim.absPath, 'utf8'), blob('quarantine-me').toString('utf8'));
       }));
+
+  await test('§11-8 疑似项降级隔离后必须可还原：还原基线是隔离实体的全量哈希', () =>
+    fixture({}, async ({ root, local }) => {
+      // 真实扫描里「疑似重复」只出现在 >256 MiB 的文件上；这里直接构造登记表条目，
+      // 走同一条「疑似项按局部哈希复核 → 降级隔离」路径，避免测试写出 256 MiB 夹具。
+      const content = blob('suspected-quarantine', 256 * 1024);
+      const abs = await put(root, 'a/big.bin', content);
+      const stat = await fs.stat(abs);
+      const partial = (await hashPartialFile(abs, stat.size)).hash;
+      const registry = new Map<string, ActRegistryEntry>([
+        [
+          registryKey(abs, 'g-suspected'),
+          {
+            id: 'e-victim',
+            absPath: abs,
+            relPath: 'a/big.bin',
+            sha256: partial,
+            size: stat.size,
+            dev: String(stat.dev),
+            ino: String(stat.ino),
+            suspected: true,
+            groupId: 'g-suspected',
+            category: 'suspected',
+          },
+        ],
+      ]);
+      const acted = await executeAct({
+        root,
+        items: [
+          {
+            id: 'e-victim',
+            absPath: abs,
+            groupId: 'g-suspected',
+            sha256: partial,
+            size: stat.size,
+            dev: String(stat.dev),
+            ino: String(stat.ino),
+          },
+        ],
+        category: 'suspected',
+        registry,
+        groupMembers: new Map([['g-suspected', ['e-victim', 'e-keeper']]]),
+        quarantineDirectory: path.join(local, 'quarantine'),
+        audit: () => {},
+        trash: async () => {
+          throw new Error('系统回收站不可用');
+        },
+      });
+      assert.equal(acted.deleted, 1);
+      assert.equal(acted.items[0].landedTo, 'quarantine');
+      const quarantineId = acted.items[0].quarantineId;
+      assert.ok(quarantineId, '降级后必须给出隔离区条目 id');
+
+      const store = new QuarantineStore(path.join(local, 'quarantine'));
+      const entries = await store.list();
+      assert.equal(entries.length, 1);
+      // 基线必须是隔离实体本身的全量哈希，而不是扫描阶段的局部哈希：
+      // 拿局部哈希当基线会让完好的副本永远校验不过。
+      assert.notEqual(entries[0].sha256, partial, '登记的不得是扫描阶段的局部哈希');
+      assert.equal(entries[0].sha256, (await hashFile(entries[0].storedPath)).toLowerCase());
+
+      const restored = await store.restore(quarantineId);
+      assert.equal(restored.restored, true, restored.reason);
+      assert.deepEqual(await fs.readFile(abs), content, '还原后字节必须与删除前一致');
+    }));
+
+  await test('历史隔离记录只登记局部哈希：如实说明基线口径不同，不得误报副本已损坏', () =>
+    withTempDir('dup-q-legacy-partial-', async (dir) => {
+      const quarantineDirectory = path.join(dir, 'quarantine');
+      const outside = path.join(dir, 'outside');
+      await fs.mkdir(outside, { recursive: true });
+      const content = blob('legacy-partial', 256 * 1024);
+      const originalPath = path.join(outside, 'restore-me.bin');
+      const entry = fakeQuarantineEntry(quarantineDirectory, originalPath, {
+        id: 'q-legacy-partial',
+        size: content.length,
+      });
+      await fs.mkdir(path.dirname(entry.storedPath), { recursive: true });
+      await fs.writeFile(entry.storedPath, content);
+      // 旧版本把扫描阶段的**首尾局部哈希**原样登记进隔离区
+      entry.sha256 = (await hashPartialFile(entry.storedPath, content.length)).hash;
+      await writeQuarantineIndex(quarantineDirectory, { version: 1, updatedAt: 1, items: [entry] });
+
+      const store = new QuarantineStore(quarantineDirectory);
+      const outcome = await store.restore('q-legacy-partial');
+      assert.equal(outcome.restored, false, '局部哈希基线无法校验完整性，不得放行');
+      assert.match(outcome.reason ?? '', /局部哈希/, '必须说明基线口径不同');
+      assert.doesNotMatch(outcome.reason ?? '', /可能已被替换/, '不得把完好的副本误报成损坏');
+      // 实体与索引记录都保留，用户可手动取回
+      assert.deepEqual(await fs.readFile(entry.storedPath), content);
+      assert.equal((await store.list()).length, 1);
+      // 覆盖开关同样不得绕过
+      const forced = await store.restore('q-legacy-partial', true);
+      assert.equal(forced.restored, false);
+      await assert.rejects(fs.stat(originalPath), { code: 'ENOENT' }, '原路径不得被写入');
+    }));
 
   // ------------------------------------------------ §11-9 删除前二次校验
 
@@ -1948,6 +2067,383 @@ async function main(): Promise<void> {
           return true;
         },
       );
+    }));
+
+  // ------------------------------------------------ M8 隔离区完整性闭环回归
+
+  await test('M8-1 覆盖还原写入中途失败：原路径文件不得被截断，隔离实体与索引必须保留', () =>
+    withTempDir('dup-q-overwrite-fail-', async (dir) => {
+      const quarantineDirectory = path.join(dir, 'quarantine');
+      const outside = path.join(dir, 'outside');
+      await fs.mkdir(quarantineDirectory, { recursive: true });
+      await fs.mkdir(outside, { recursive: true });
+
+      const content = Buffer.alloc(64, 0x41);
+      const originalPath = path.join(outside, 'restore-me.txt');
+      const entry = fakeQuarantineEntry(quarantineDirectory, originalPath, {
+        id: 'q-overwrite-fail',
+        size: content.length,
+        sha256: createHash('sha256').update(content).digest('hex'),
+      });
+      await fs.mkdir(path.dirname(entry.storedPath), { recursive: true });
+      await fs.writeFile(entry.storedPath, content);
+      await writeQuarantineIndex(quarantineDirectory, { version: 1, updatedAt: 1, items: [entry] });
+
+      // 目标已存在且有用户自己的内容
+      const userContent = 'USER-ORIGINAL-CONTENT';
+      await fs.writeFile(originalPath, userContent);
+
+      // 注入：复制动作失败（模拟磁盘满 / 权限撤销）。
+      // 注入的是**底层复制**，不是整个移动——「临时文件 + 原子替换」这层保护
+      // 必须在注入点之上，否则这条用例就绕过了它要验证的东西。
+      const store = faultyQuarantineStore(quarantineDirectory, {
+        copy: async (source, destination, exclusive) => {
+          if (exclusive && source === entry.storedPath) {
+            // 模拟复制中途失败：临时文件已落一半
+            await fs.writeFile(destination, Buffer.alloc(16, 0x00));
+            throw new Error('模拟：写入中途失败');
+          }
+          return defaultQuarantineFileOps.copy(source, destination, exclusive);
+        },
+      });
+      const outcome = await store.restore('q-overwrite-fail', true);
+      assert.equal(outcome.restored, false, '写入失败不得报还原成功');
+      // 关键断言：用户原路径上的文件**没有**被截断
+      assert.equal(await fs.readFile(originalPath, 'utf8'), userContent, '原路径文件不得被截断或损坏');
+      // 隔离实体与索引记录都必须保留，用户还能重试
+      assert.deepEqual(await fs.readFile(entry.storedPath), content, '隔离实体必须保留');
+      assert.equal((await store.list()).length, 1, '索引记录必须保留');
+    }));
+
+  await test('M8-9 覆盖还原失败且旧目标大小相同：不得误报「已还原」', () =>
+    withTempDir('dup-q-overwrite-same-', async (dir) => {
+      const quarantineDirectory = path.join(dir, 'quarantine');
+      const outside = path.join(dir, 'outside');
+      await fs.mkdir(quarantineDirectory, { recursive: true });
+      await fs.mkdir(outside, { recursive: true });
+
+      const content = Buffer.alloc(64, 0x41);
+      const originalPath = path.join(outside, 'restore-me.txt');
+      const entry = fakeQuarantineEntry(quarantineDirectory, originalPath, {
+        id: 'q-same-size',
+        size: content.length,
+        sha256: createHash('sha256').update(content).digest('hex'),
+      });
+      await fs.mkdir(path.dirname(entry.storedPath), { recursive: true });
+      await fs.writeFile(entry.storedPath, content);
+      await writeQuarantineIndex(quarantineDirectory, { version: 1, updatedAt: 1, items: [entry] });
+
+      // 目标已有**同样大小**但内容不同的旧文件
+      const oldContent = Buffer.alloc(content.length, 0x42);
+      await fs.writeFile(originalPath, oldContent);
+
+      const store = faultyQuarantineStore(quarantineDirectory, {
+        copy: async (source, destination, exclusive) => {
+          if (exclusive && source === entry.storedPath) {
+            await fs.writeFile(destination, Buffer.alloc(16, 0x00));
+            throw new Error('模拟：写入中途失败');
+          }
+          return defaultQuarantineFileOps.copy(source, destination, exclusive);
+        },
+      });
+      const outcome = await store.restore('q-same-size', true);
+      // 关键断言：旧目标还在（内容根本没写回），不得报「已还原」
+      assert.equal(outcome.restored, false, '写入失败且旧目标未被替换时不得报已还原');
+      assert.deepEqual(await fs.readFile(originalPath), oldContent, '旧目标必须原封不动');
+      assert.deepEqual(await fs.readFile(entry.storedPath), content, '隔离实体必须保留');
+      assert.equal((await store.list()).length, 1, '索引记录必须保留，用户还能重试');
+    }));
+
+  await test('M8-2 覆盖还原写成功但清理隔离副本失败：必须报「已还原」而不是「失败」', () =>
+    withTempDir('dup-q-overwrite-copy-', async (dir) => {
+      const quarantineDirectory = path.join(dir, 'quarantine');
+      const outside = path.join(dir, 'outside');
+      await fs.mkdir(quarantineDirectory, { recursive: true });
+      await fs.mkdir(outside, { recursive: true });
+
+      const content = Buffer.alloc(64, 0x41);
+      const originalPath = path.join(outside, 'restore-me.txt');
+      const entry = fakeQuarantineEntry(quarantineDirectory, originalPath, {
+        id: 'q-overwrite-copy',
+        size: content.length,
+        sha256: createHash('sha256').update(content).digest('hex'),
+      });
+      await fs.mkdir(path.dirname(entry.storedPath), { recursive: true });
+      await fs.writeFile(entry.storedPath, content);
+      await writeQuarantineIndex(quarantineDirectory, { version: 1, updatedAt: 1, items: [entry] });
+      await fs.writeFile(originalPath, 'USER-OLD');
+
+      // 注入：删除隔离副本失败（复制与替换都正常）
+      const store = faultyQuarantineStore(quarantineDirectory, {
+        unlink: async (filePath) => {
+          if (filePath === entry.storedPath) throw new Error('模拟：清理隔离副本失败');
+          return defaultQuarantineFileOps.unlink(filePath);
+        },
+      });
+      const outcome = await store.restore('q-overwrite-copy', true);
+      // 内容已经写回：必须报成功，否则用户会以为文件还在隔离区并反复重试
+      assert.equal(outcome.restored, true, `已写回却报失败：${outcome.reason ?? ''}`);
+      assert.match(outcome.reason ?? '', /副本.*保留/, '必须说明副本仍留在隔离区');
+      assert.deepEqual(await fs.readFile(originalPath), content, '原路径必须是隔离副本的完整字节');
+      // 实体还在 → 索引记录也必须还在
+      assert.deepEqual(await fs.readFile(entry.storedPath), content, '隔离副本仍在');
+      assert.equal((await store.list()).length, 1, '实体仍在时索引记录必须保留');
+    }));
+
+  await test('M8-3 跨卷复制成功、删除源失败：隔离副本必须留在索引里（不得成为孤儿）', () =>
+    withTempDir('dup-q-exdev-', async (dir) => {
+      const quarantineDirectory = path.join(dir, 'quarantine');
+      const outside = path.join(dir, 'outside');
+      await fs.mkdir(quarantineDirectory, { recursive: true });
+      await fs.mkdir(outside, { recursive: true });
+
+      const content = Buffer.alloc(64, 0x41);
+      const originalPath = path.join(outside, 'source.bin');
+      await fs.writeFile(originalPath, content);
+
+      // 注入：改名抛 EXDEV（跨卷），复制成功、删除源失败
+      const store = faultyQuarantineStore(quarantineDirectory, {
+        rename: async (from, to) => {
+          if (to.includes(path.join('quarantine', 'files'))) {
+            throw Object.assign(new Error('模拟：跨卷改名'), { code: 'EXDEV' });
+          }
+          return defaultQuarantineFileOps.rename(from, to);
+        },
+        unlink: async (filePath) => {
+          if (filePath === originalPath) throw new Error('模拟：删除源文件失败');
+          return defaultQuarantineFileOps.unlink(filePath);
+        },
+      });
+      // 直接走 store()：登记 → 移动（副本已就位但源未删）
+      let caught: unknown;
+      try {
+        await store.store(originalPath, content.length);
+      } catch (err) {
+        caught = err;
+      }
+      assert.ok(caught, '源删除失败必须报错');
+      // 关键断言：索引里**必须**留着这条记录，否则副本成了无法还原的孤儿
+      const items = await store.list();
+      assert.equal(items.length, 1, '副本已就位时索引记录不得被回滚删除');
+      assert.deepEqual(await fs.readFile(items[0].storedPath), content, '隔离副本内容必须完整');
+      // 源文件仍在原处（数据没丢）
+      assert.deepEqual(await fs.readFile(originalPath), content, '源文件必须仍在原处');
+    }));
+
+  await test('M8-4 隔离过程中文件被替换：必须移回原路径并放弃本次删除', () =>
+    withTempDir('dup-q-replaced-', async (dir) => {
+      const quarantineDirectory = path.join(dir, 'quarantine');
+      const outside = path.join(dir, 'outside');
+      await fs.mkdir(quarantineDirectory, { recursive: true });
+      await fs.mkdir(outside, { recursive: true });
+
+      const originalContent = Buffer.alloc(64, 0x41);
+      const replacement = Buffer.alloc(64, 0x42);
+      const absPath = path.join(outside, 'target.bin');
+      await fs.writeFile(absPath, originalContent);
+      const stat = await fs.stat(absPath);
+      const sha256 = createHash('sha256').update(originalContent).digest('hex');
+
+      // 注入：在「改名」这一步把源文件换成同尺寸的其它内容（模拟复核后的 TOCTOU）
+      const store = faultyQuarantineStore(quarantineDirectory, {
+        rename: async (from, to) => {
+          await fs.writeFile(from, replacement);
+          return defaultQuarantineFileOps.rename(from, to);
+        },
+      });
+      const acted = await executeAct({
+        root: outside,
+        items: [
+          {
+            id: 'e-replaced',
+            absPath,
+            groupId: 'g-replaced',
+            sha256,
+            size: stat.size,
+            dev: String(stat.dev),
+            ino: String(stat.ino),
+          },
+        ],
+        category: 'identical',
+        registry: new Map([
+          [
+            registryKey(absPath, 'g-replaced'),
+            {
+              id: 'e-replaced',
+              absPath,
+              relPath: 'target.bin',
+              sha256,
+              size: stat.size,
+              dev: String(stat.dev),
+              ino: String(stat.ino),
+              groupId: 'g-replaced',
+              category: 'identical',
+            },
+          ],
+        ]),
+        groupMembers: new Map([['g-replaced', ['e-replaced', 'e-keeper']]]),
+        quarantineDirectory,
+        quarantineStore: store,
+        audit: () => {},
+        trash: async () => {
+          throw new Error('模拟：系统回收站不可用');
+        },
+      });
+
+      // 替换后的那份**不该**被当作本次删除的结果
+      assert.equal(acted.deleted, 0, '被替换的文件不得算作已删除');
+      assert.equal(acted.skipped, 1);
+      assert.equal(acted.items[0].outcome, 'skipped-changed');
+      assert.match(acted.items[0].reason ?? '', /扫描后已变更/, '必须说明扫描后已变更');
+      // 替换后的内容必须被移回原路径（不能既不删、又扣在隔离区）
+      assert.deepEqual(await fs.readFile(absPath), replacement, '替换后的内容必须回到原路径');
+      // 索引不得留下残留记录
+      assert.equal((await store.list()).length, 0, '撤销后索引不得留下记录');
+    }));
+
+  await test('M8-5 基线建立失败：隔离结果必须如实标注「未建立完整性基线」', () =>
+    withTempDir('dup-q-nobaseline-', async (dir) => {
+      const quarantineDirectory = path.join(dir, 'quarantine');
+      const outside = path.join(dir, 'outside');
+      await fs.mkdir(quarantineDirectory, { recursive: true });
+      await fs.mkdir(outside, { recursive: true });
+
+      const content = Buffer.alloc(64, 0x41);
+      const absPath = path.join(outside, 'target.bin');
+      await fs.writeFile(absPath, content);
+      const stat = await fs.stat(absPath);
+      const sha256 = createHash('sha256').update(content).digest('hex');
+
+      // 注入：哈希读取失败
+      const store = faultyQuarantineStore(quarantineDirectory, {
+        hash: async () => {
+          throw new Error('模拟：哈希读取失败');
+        },
+      });
+      const acted = await executeAct({
+        root: outside,
+        items: [
+          { id: 'e-nb', absPath, groupId: 'g-nb', sha256, size: stat.size, dev: String(stat.dev), ino: String(stat.ino) },
+        ],
+        category: 'identical',
+        registry: new Map([
+          [
+            registryKey(absPath, 'g-nb'),
+            {
+              id: 'e-nb', absPath, relPath: 'target.bin', sha256, size: stat.size,
+              dev: String(stat.dev), ino: String(stat.ino), groupId: 'g-nb', category: 'identical',
+            },
+          ],
+        ]),
+        groupMembers: new Map([['g-nb', ['e-nb', 'e-keeper']]]),
+        quarantineDirectory,
+        quarantineStore: store,
+        audit: () => {},
+        trash: async () => {
+          throw new Error('模拟：系统回收站不可用');
+        },
+      });
+      assert.equal(acted.deleted, 1, '文件确实已移入隔离区');
+      assert.match(acted.items[0].reason ?? '', /未能建立完整性基线/, '必须如实标注基线缺失');
+      // 还原时必须明确说明未做内容校验，且字节正确
+      const quarantineId = acted.items[0].quarantineId;
+      assert.ok(quarantineId);
+      const restored = await store.restore(quarantineId);
+      assert.equal(restored.restored, true, restored.reason);
+      assert.match(restored.reason ?? '', /未做内容校验/, '必须如实说明未做内容校验');
+      assert.deepEqual(await fs.readFile(absPath), content, '字节必须一致');
+    }));
+
+  await test('M8-6 空哈希历史记录：还原必须明确说明未做内容校验，且字节正确', () =>
+    withTempDir('dup-q-emptyhash-', async (dir) => {
+      const quarantineDirectory = path.join(dir, 'quarantine');
+      const outside = path.join(dir, 'outside');
+      await fs.mkdir(quarantineDirectory, { recursive: true });
+      await fs.mkdir(outside, { recursive: true });
+
+      const content = Buffer.alloc(64, 0x41);
+      const originalPath = path.join(outside, 'legacy.txt');
+      const entry = fakeQuarantineEntry(quarantineDirectory, originalPath, {
+        id: 'q-empty-hash',
+        size: content.length,
+        sha256: '',
+      });
+      await fs.mkdir(path.dirname(entry.storedPath), { recursive: true });
+      await fs.writeFile(entry.storedPath, content);
+      await writeQuarantineIndex(quarantineDirectory, { version: 1, updatedAt: 1, items: [entry] });
+
+      const store = new QuarantineStore(quarantineDirectory);
+      const outcome = await store.restore('q-empty-hash');
+      assert.equal(outcome.restored, true, '空哈希不得阻止还原');
+      assert.match(outcome.reason ?? '', /未做内容校验/, '必须明确说明未做内容校验');
+      assert.doesNotMatch(outcome.reason ?? '', /校验通过/, '不得暗示校验通过');
+      assert.deepEqual(await fs.readFile(originalPath), content, '字节必须一致');
+      assert.equal((await store.list()).length, 0, '还原后索引必须清空');
+    }));
+
+  await test('M8-7 强制覆盖还原：目标字节必须等于隔离副本，隔离实体与索引都要清干净', () =>
+    withTempDir('dup-q-forceover-', async (dir) => {
+      const quarantineDirectory = path.join(dir, 'quarantine');
+      const outside = path.join(dir, 'outside');
+      await fs.mkdir(quarantineDirectory, { recursive: true });
+      await fs.mkdir(outside, { recursive: true });
+
+      const content = Buffer.alloc(128, 0x37);
+      const originalPath = path.join(outside, 'force.txt');
+      const entry = fakeQuarantineEntry(quarantineDirectory, originalPath, {
+        id: 'q-force',
+        size: content.length,
+        sha256: createHash('sha256').update(content).digest('hex'),
+      });
+      await fs.mkdir(path.dirname(entry.storedPath), { recursive: true });
+      await fs.writeFile(entry.storedPath, content);
+      await writeQuarantineIndex(quarantineDirectory, { version: 1, updatedAt: 1, items: [entry] });
+      await fs.writeFile(originalPath, 'OLD');
+
+      const store = new QuarantineStore(quarantineDirectory);
+      const blocked = await store.restore('q-force');
+      assert.equal(blocked.restored, false, '目标被占用时不得静默覆盖');
+      assert.equal(await fs.readFile(originalPath, 'utf8'), 'OLD', '被占用时原文件不得被动过');
+
+      const forced = await store.restore('q-force', true);
+      assert.equal(forced.restored, true, forced.reason);
+      assert.deepEqual(await fs.readFile(originalPath), content, '目标字节必须等于隔离副本');
+      assert.equal(await fs.stat(entry.storedPath).then(() => true, () => false), false, '隔离实体必须已移除');
+      assert.equal((await store.list()).length, 0, '索引必须清空');
+    }));
+
+  await test('M8-8 崩溃窗口（实体已落地、基线索引未更新）：重启后仍能列出并还原', () =>
+    withTempDir('dup-q-crash-', async (dir) => {
+      const quarantineDirectory = path.join(dir, 'quarantine');
+      const outside = path.join(dir, 'outside');
+      await fs.mkdir(quarantineDirectory, { recursive: true });
+      await fs.mkdir(outside, { recursive: true });
+
+      const content = Buffer.alloc(64, 0x41);
+      const originalPath = path.join(outside, 'crash.txt');
+      await fs.writeFile(originalPath, content);
+
+      // 注入：基线写入索引时失败（模拟进程在「实体落地后、基线落账前」中断）
+      let writes = 0;
+      const store = new QuarantineStore(quarantineDirectory, async (filePath, data) => {
+        writes += 1;
+        if (writes >= 2) throw new Error('模拟：基线索引写入失败');
+        const { writeJsonAtomic } = await import('../electron/engine/manifest');
+        await writeJsonAtomic(filePath as string, data);
+      });
+      const stored = await store.store(originalPath, content.length);
+      assert.equal(stored.sha256, '', '基线未落账时不得伪造哈希');
+      assert.equal(await fs.stat(originalPath).then(() => true, () => false), false, '实体已移走');
+
+      // 重新实例化 = 相当于应用重启
+      const reopened = new QuarantineStore(quarantineDirectory);
+      const listed = await reopened.list();
+      assert.equal(listed.length, 1, '重启后必须仍能列出该条目（不得静默丢失）');
+      assert.equal(listed[0].sha256, '', '未建立基线的记录必须保持为空');
+      const restored = await reopened.restore(listed[0].id);
+      assert.equal(restored.restored, true, restored.reason);
+      assert.match(restored.reason ?? '', /未做内容校验/, '必须如实说明未做内容校验');
+      assert.deepEqual(await fs.readFile(originalPath), content, '字节必须一致');
     }));
 
   await test('T17 隔离区实体被换成同样大小的其它内容：还原被拒，实体与索引记录都保留', () =>
