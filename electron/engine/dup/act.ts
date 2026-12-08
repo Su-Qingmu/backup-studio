@@ -570,7 +570,7 @@ export class QuarantineStore {
       // 报成「还原失败」会让用户以为文件还在隔离区，甚至反复重试。
       const landed = err instanceof QuarantineMoveError && err.copied
         ? true
-        : await this.targetLanded(entry.originalPath, entry.size);
+        : await this.targetMatchesQuarantine(entry);
       if (landed) {
         return {
           restored: true,
@@ -607,15 +607,23 @@ export class QuarantineStore {
   }
 
   /**
-   * 磁盘事实：原路径是否已经拿到完整内容。
+   * 磁盘事实：原路径是否已经拿到**隔离实体的内容**。
    *
-   * 覆盖还原时目标可能原本就存在，因此只在**移动失败**的分支里调用；
-   * 调用前已确认过目标未被占用或用户显式要求覆盖。
+   * 不能只看「存在且大小相同」：覆盖场景下目标**本来就存在**，
+   * 旧目标大小恰好相同时，「写入其实失败了」会被误判成「已还原」——
+   * 用户据此停止重试，隔离副本与索引被永远留下，而原路径还是旧内容。
+   * 因此必须比对**内容**。
+   *
+   * 比对对象优先用登记基线（还原前已校验过实体哈希 == 基线）；
+   * 没有基线时（历史记录或基线建立失败）退化为与隔离实体当前内容比对。
    */
-  private async targetLanded(originalPath: string, size: number): Promise<boolean> {
+  private async targetMatchesQuarantine(entry: QuarantineEntry): Promise<boolean> {
     try {
-      const stat = await fs.lstat(originalPath);
-      return stat.isFile() && stat.size === size;
+      const actual = (await this.fileOps.hash(entry.originalPath)).toLowerCase();
+      const expected = entry.sha256.trim().toLowerCase();
+      if (expected) return actual === expected;
+      const stored = (await this.fileOps.hash(entry.storedPath)).toLowerCase();
+      return actual === stored;
     } catch {
       return false;
     }

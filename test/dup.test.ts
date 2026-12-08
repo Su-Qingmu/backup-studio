@@ -2115,6 +2115,45 @@ async function main(): Promise<void> {
       assert.equal((await store.list()).length, 1, '索引记录必须保留');
     }));
 
+  await test('M8-9 覆盖还原失败且旧目标大小相同：不得误报「已还原」', () =>
+    withTempDir('dup-q-overwrite-same-', async (dir) => {
+      const quarantineDirectory = path.join(dir, 'quarantine');
+      const outside = path.join(dir, 'outside');
+      await fs.mkdir(quarantineDirectory, { recursive: true });
+      await fs.mkdir(outside, { recursive: true });
+
+      const content = Buffer.alloc(64, 0x41);
+      const originalPath = path.join(outside, 'restore-me.txt');
+      const entry = fakeQuarantineEntry(quarantineDirectory, originalPath, {
+        id: 'q-same-size',
+        size: content.length,
+        sha256: createHash('sha256').update(content).digest('hex'),
+      });
+      await fs.mkdir(path.dirname(entry.storedPath), { recursive: true });
+      await fs.writeFile(entry.storedPath, content);
+      await writeQuarantineIndex(quarantineDirectory, { version: 1, updatedAt: 1, items: [entry] });
+
+      // 目标已有**同样大小**但内容不同的旧文件
+      const oldContent = Buffer.alloc(content.length, 0x42);
+      await fs.writeFile(originalPath, oldContent);
+
+      const store = faultyQuarantineStore(quarantineDirectory, {
+        copy: async (source, destination, exclusive) => {
+          if (exclusive && source === entry.storedPath) {
+            await fs.writeFile(destination, Buffer.alloc(16, 0x00));
+            throw new Error('模拟：写入中途失败');
+          }
+          return defaultQuarantineFileOps.copy(source, destination, exclusive);
+        },
+      });
+      const outcome = await store.restore('q-same-size', true);
+      // 关键断言：旧目标还在（内容根本没写回），不得报「已还原」
+      assert.equal(outcome.restored, false, '写入失败且旧目标未被替换时不得报已还原');
+      assert.deepEqual(await fs.readFile(originalPath), oldContent, '旧目标必须原封不动');
+      assert.deepEqual(await fs.readFile(entry.storedPath), content, '隔离实体必须保留');
+      assert.equal((await store.list()).length, 1, '索引记录必须保留，用户还能重试');
+    }));
+
   await test('M8-2 覆盖还原写成功但清理隔离副本失败：必须报「已还原」而不是「失败」', () =>
     withTempDir('dup-q-overwrite-copy-', async (dir) => {
       const quarantineDirectory = path.join(dir, 'quarantine');
