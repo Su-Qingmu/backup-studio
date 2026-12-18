@@ -1,4 +1,3 @@
-import path from 'node:path';
 import { Worker } from 'node:worker_threads';
 import type { CopyResult, CopyTask, WorkerRequest, WorkerResponse } from './copyWorker';
 
@@ -102,10 +101,6 @@ export class CopyPool {
     this.pump();
   }
 
-  /** 介质恢复后重新派发被中断的任务 */
-  requeue(task: CopyTask, callbacks: PoolCallbacks): void {
-    this.submit(task, callbacks);
-  }
 
   get pendingCount(): number {
     return this.queue.length;
@@ -165,8 +160,4 @@ export class CopyPool {
         break;
     }
   }
-}
-
-export function defaultWorkerPath(): string {
-  return path.join(__dirname, 'copyWorker.js');
 }

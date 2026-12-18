@@ -1,7 +1,7 @@
 import path from 'node:path';
 import { promises as fs, realpathSync } from 'node:fs';
 import { createHash, randomUUID } from 'node:crypto';
-import type { AutoChange, AutoCommit, AutoPair, AutoRecycleEntry, AutoVersion } from '../../../shared/aut-types';
+import type { AutoCommit, AutoPair, AutoRecycleEntry, AutoVersion } from '../../../shared/aut-types';
 import { writeJsonAtomic } from '../manifest';
 import { hashFile } from '../hash';
 import { code, safePath, statFollowing, statMaybe } from './config';
@@ -798,8 +798,4 @@ export async function writeVersion(
   history.versions.push(version);
   await ledger.appendVersion(version, gate);
   return version;
-}
-
-export function changeOf(relPath: string, kind: AutoChange['kind'], hash?: string, size?: number, versionId?: string): AutoChange {
-  return { relPath, kind, ...(hash ? { hash } : {}), ...(typeof size === 'number' ? { size } : {}), ...(versionId ? { versionId } : {}) };
 }

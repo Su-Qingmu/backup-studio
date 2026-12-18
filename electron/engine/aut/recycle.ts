@@ -1,8 +1,7 @@
-import { randomUUID } from 'node:crypto';
 import { promises as fs } from 'node:fs';
 import type { AutoPair, AutoRecycleEntry } from '../../../shared/aut-types';
 import { safePath, statMaybe } from './config';
-import { fault, stamp, type Gate } from './copy';
+import { fault, type Gate } from './copy';
 import type { WritePermit } from './permit';
 
 export const recycleBytes = (entries: AutoRecycleEntry[]) => entries.reduce((n, entry) => n + entry.size, 0);
@@ -48,28 +47,4 @@ export async function ensureRoom(
     await save();
   }
   if (recycleBytes(entries) + size > pair.recycleMaxBytes) throw fault('RECYCLE_FULL', '回收站容量不足；未授权清理的副本已保留');
-}
-
-/**
- * 把备份端文件移入回收站（旧版物理存储路径）。
- *
- * 新流程的内容保存在介质对象库，由 `sync.ts` 负责登记版本；
- * 这里保留给迁移过来的旧版回收项使用。
- */
-export async function moveToRecycle(pair: AutoPair, entries: AutoRecycleEntry[], relPath: string, kind: AutoRecycleEntry['kind'], expected: string, permit: WritePermit, gate: Gate, save: Gate) {
-  const origin = await safePath(pair.targetRoot, relPath);
-  const original = await fs.lstat(origin);
-  if (!original.isFile() || stamp(original) !== expected) throw fault('CONFLICT', '备份文件已变更');
-  await ensureRoom(pair, entries, original.size, permit, gate, save);
-  const id = randomUUID();
-  const dest = await recyclePath(pair, id);
-  const dir = await safePath(pair.targetRoot, `.backup-studio/aut-recycle/${pair.id}`);
-  await gate(); await fs.mkdir(dir, { recursive: true });
-  const at = Date.now();
-  const item = { id, relPath, size: original.size, at, expiresAt: at + pair.retentionDays * 86_400_000, kind, pending: true };
-  entries.push(item);
-  await save();
-  if (stamp(await fs.lstat(origin)) !== expected) throw fault('CONFLICT', '备份文件已变更');
-  await gate(); await fs.rename(origin, dest);
-  item.pending = false;
 }

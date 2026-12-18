@@ -51,7 +51,7 @@ function groupEvidence(evidence: EvidenceItem[]): { groups: { title: string; ite
   return { groups, notApplicable };
 }
 
-export function MediaDiagnostics({ api, root, disabled, permit }: { api: BackupAPI; root: string; disabled: boolean; permit?: WritePermit | null }) {
+export function MediaDiagnostics({ api, root, disabled, permit, repairDryRunSupported }: { api: BackupAPI; root: string; disabled: boolean; permit?: WritePermit | null; repairDryRunSupported?: boolean }) {
   const [report, setReport] = useState<HealthReport>();
   const [matrix, setMatrix] = useState<CapabilityRow[]>();
   const [platform, setPlatform] = useState('Windows');
@@ -107,10 +107,11 @@ export function MediaDiagnostics({ api, root, disabled, permit }: { api: BackupA
           </details>
         ) : null}
       </details>
-      {report.condition === 'filesystem-repair' && report.volume && <fieldset disabled={locked || !report.permission}>
+      {report.condition === 'filesystem-repair' && report.volume && <fieldset disabled={locked || !report.permission || !repairDryRunSupported}>
         <legend>人工修复预检与镜像演练</legend>
         <label>作用分区 <select value={selected} onChange={(e) => { setSelected(e.target.value); setConfirm(false); setAccepted(false); }}><option value="">请选择</option><option>{report.volume}</option></select></label>
         {!report.permission && <p>权限不足，只能查看或导出证据。</p>}
+        {!repairDryRunSupported && <p>修复演练只对当前手动备份目标开放；自动配对目标暂不支持演练，可查看或导出证据。</p>}
         {!confirm ? <button className="btn btn-sm" disabled={!selected} onClick={() => setConfirm(true)}>确认作用分区</button> : <>
           <p>系统修复可能影响同卷其他文件。本次只保存关键扇区到本机，不运行写修复；请先确认拥有可用副本。</p>
           <label><input type="checkbox" checked={accepted} onChange={(e) => setAccepted(e.target.checked)} /> 我了解风险并接受免责提示</label>

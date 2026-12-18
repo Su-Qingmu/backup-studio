@@ -773,6 +773,7 @@ export default function App() {
                   etaMs={summary?.etaMs ?? 0}
                   activeFile={summary?.activeFile}
                   assessment={state?.assessment ?? null}
+                  targetRoot={state?.targetRoot ?? ''}
                   quarantine={state?.quarantine ?? null}
                   onPause={() => void api.pause()}
                   onResume={() => void api.resume()}
@@ -788,6 +789,7 @@ export default function App() {
               api={api}
               root={diagnosticsRoot}
               permit={diagnosticsRoot ? state?.writePermits?.[diagnosticsRoot] ?? null : null}
+              repairDryRunSupported={Boolean(diagnosticsRoot) && diagnosticsRoot === state?.targetRoot}
               disabled={phase === 'running' || phase === 'paused'}
             />
 

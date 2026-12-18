@@ -22,6 +22,7 @@ import {
   MEDIA_ERROR_CODES,
   type MediaProbe,
 } from './media';
+import type { StartOptions } from '../../shared/ipc-types';
 import {
   createDurableDirectory,
   historyDir,
@@ -300,22 +301,7 @@ function assertDistinctRoots(sourceRoot: string, targetRoot: string): void {
   }
 }
 
-export interface StartOptions {
-  sourceRoot: string;
-  targetRoot: string;
-  syncMode: SyncMode;
-  /** 用户已确认高风险删除 */
-  allowMassDelete: boolean;
-  /** 断点续传：校验并复用未完成任务的 .part 分片 */
-  resume: boolean;
-  /**
-   * 「需人工确认」回执：携带用户确认时的许可修订号。
-   *
-   * 卷级健康无法判定时，许可要求用户显式确认；回执必须与当前许可的修订号
-   * 一致，判定更新后旧回执自动失效。主进程强制校验。
-   */
-  acknowledgeRisk?: number;
-}
+export type { StartOptions } from '../../shared/ipc-types';
 
 /** 恢复选项：用户确认后才允许继续写入 */
 export interface RecoverOptions {
@@ -478,10 +464,6 @@ export class BackupService extends EventEmitter {
     return { ...this.state, logs: [...this.state.logs] };
   }
 
-  setSyncMode(mode: SyncMode): void {
-    this.state.syncMode = mode;
-    this.emitState();
-  }
 
   /**
    * 备份是否正在执行。
@@ -1243,7 +1225,10 @@ export class BackupService extends EventEmitter {
     if (report.condition === 'verified' && report.assessment.level === 'L0') this.blockedTargets.delete(riskKey);
     // 判定结论必须带上它针对的目标：换了目标，上一份判定就不再适用。
     report.assessment.targetRoot = targetRoot;
-    this.state.assessment = report.assessment;
+    // state.assessment 是手动目标的展示状态：检测其他目标（自动配对后台探测、
+    // writeGate 任意目标）不得覆盖它，否则手动界面会显示别的介质的判定与证据。
+    // 其他目标的结论仍按目标缓存在 reports/permits 里，不受影响。
+    if (relevant) this.state.assessment = report.assessment;
     // 许可与判定同源：界面只消费主进程的裁决，不再自行推导安全规则。
     const permit = await this.buildWritePermit(targetRoot, report);
     this.permits.set(targetRoot, permit);
@@ -1558,10 +1543,6 @@ export class BackupService extends EventEmitter {
     return local;
   }
 
-  /** 最近一次只读探测的结果 */
-  getLastProbe(): MediaProbe | null {
-    return this.lastProbe;
-  }
 
   /** 标记隔离观察；标记可撤销，不等同于「物理坏盘」 */
   async quarantine(targetRoot: string, reason: string): Promise<QuarantineMark> {
@@ -1569,7 +1550,8 @@ export class BackupService extends EventEmitter {
     const mark: QuarantineMark = {
       targetRoot,
       reason,
-      level: assessment?.level ?? 'L2',
+      // 只采信针对本目标的判定等级；串用的等级会把隔离依据写错。
+      level: assessment && assessment.targetRoot === targetRoot ? assessment.level : 'L2',
       at: now(),
       released: false,
     };

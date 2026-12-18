@@ -130,7 +130,7 @@ backup-studio/
 │  ├─ lib/                  # api / format / spring / mock
 │  ├─ hooks/
 │  └─ styles/               # tokens / base / app
-├─ test/                      # 八套测试：引擎 54 例 / 自动备份 19 例 / 写入闸门 8 例 / 回收站 26 例 / 事务恢复 17 例 / 重复检测 71 例 / 定位授权 26 例 / 回收站崩溃注入 44 例
+├─ test/                      # 测试套件（清单以 package.json 的 test 链为准）
 │  ├─ engine.test.ts          # 引擎与容灾回归
 │  ├─ auto-sync.test.ts       # 自动备份
 │  ├─ write-gate.test.ts      # 写入闸门与容灾桥接
@@ -180,7 +180,7 @@ npm.cmd run test:transaction  # 事务中断恢复测试（需先 build:electron
 npm.cmd run test:dup       # 重复文件检测与清理测试
 npm.cmd run test:reveal    # 文件定位授权测试
 npm.cmd run test:recycle-crash  # 回收站删除事务崩溃注入测试
-npm.cmd run test           # 一次跑完上面八套
+npm.cmd run test           # 一次跑完全部套件（清单见 package.json 的 test 链）
 npm.cmd start              # 构建后启动 Electron
 npm.cmd run pack:win       # 打包 Windows NSIS 安装包 → release/
 npm.cmd run pack:linux     # 打包 Linux AppImage + deb → release/
@@ -193,14 +193,14 @@ npm.cmd run pack:linux     # 打包 Linux AppImage + deb → release/
 
 ## CI 双平台构建
 
-- `.github/workflows/ci.yml` —— push / PR 触发：安装 → 类型检查 → 构建渲染层 → 构建主进程 → `npm test`（一次跑完全部八套测试：引擎 / 自动备份 / 写入闸门 / 回收站 / 事务恢复 / 重复文件检测 / 定位授权 / 回收站崩溃注入）（各步均在本地实际运行通过；CI 上的实际执行尚未验证）
+- `.github/workflows/ci.yml` —— push / PR 触发：安装 → 类型检查 → 构建渲染层 → 构建主进程 → `npm test`（一次跑完全部测试套件，清单以 package.json 的 test 链为准）（各步均在本地实际运行通过；CI 上的实际执行尚未验证）
 - `.github/workflows/release.yml` —— 打 tag `v*.*.*` 触发：Windows NSIS + Linux AppImage/deb 构建并上传 Release。发版前会跑完整 `npm test` 门禁、校验 tag 与 `package.json` 版本一致、只打包不发布、断言产物存在（**尚未执行验证**）
 
 ---
 
 ## 测试
 
-`npm.cmd run test` 一次跑完八套用例（共 265 项，其中 1 项在 Windows 上按环境跳过）：
+`npm.cmd run test` 一次跑完全部套件（清单以 package.json 的 `test` 链为准；通过/失败/跳过数以当次运行输出为准，不在此硬编码总数）。下列为主要套件说明：
 
 ### 引擎测试 `npm.cmd run test:engine`
 

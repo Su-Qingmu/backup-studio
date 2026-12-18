@@ -25,6 +25,9 @@ import type {
   BackupRevealState,
 } from '../shared/reveal-types';
 import type { ThemeMode, ThemeState } from '../shared/theme-types';
+import type { PlanPayload, ProgressPayload, StartOptions } from '../shared/ipc-types';
+
+export type { PlanPayload, ProgressPayload, StartOptions } from '../shared/ipc-types';
 
 /**
  * 建窗那一刻主进程解析出的实际亮暗（issue #11）。
@@ -89,33 +92,6 @@ function quarantineError(failure: { code?: string; message?: string } | undefine
   const error = new Error(failure?.message ?? '隔离区操作失败') as Error & { code?: string };
   error.code = failure?.code;
   return error;
-}
-
-export interface StartOptions {
-  sourceRoot: string;
-  targetRoot: string;
-  syncMode: SyncMode;
-  allowMassDelete: boolean;
-  resume: boolean;
-  /** 「需人工确认」回执：携带用户确认时的许可修订号 */
-  acknowledgeRisk?: number;
-}
-
-export interface PlanPayload {
-  actions: PlanAction[];
-  summary: AppState['summary'];
-  requiresConfirmation: boolean;
-  confirmReason: string;
-  /** 本次计划的定位授权作用域 ID；没有则表示当前不允许定位。 */
-  revealScopeId?: string;
-}
-
-export interface ProgressPayload {
-  copiedBytes: number;
-  bytes: number;
-  activeFile?: string;
-  throughput: number;
-  etaMs: number;
 }
 
 /**

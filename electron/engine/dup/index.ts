@@ -211,7 +211,7 @@ export class DuplicateFinder extends EventEmitter implements DupApi {
 
   /** 更新阶段进度：已处理/总数、已读字节、吞吐与预计剩余 */
   private setProgress(phase: DupProgress['phase'], label: string, done: number, total: number, bytesRead: number): void {
-    // 取消是终态：迟到��进度回调不得把相位改回「局部哈希」，
+    // 取消是终态：迟到的进度回调不得把相位改回「局部哈希」，
     // 否则用户点了取消，界面却又显示扫描在跑（FR-15）。
     // 只压制「被取消的那一次操作」的迟到回调：新操作会推进 operationToken，不受影响。
     if (this.phase === 'cancelled' && this.cancelToken === this.operationToken) return;
@@ -715,7 +715,7 @@ export class DuplicateFinder extends EventEmitter implements DupApi {
       const result = await this.store.remove(sha256);
       this.suppressionItems = result.items;
       this.event('撤销抑制', `撤销 ${result.removed} 条`);
-      this.options.onSuppressionsChanged?.(this.currentRoot, '抑制清单已变更，旧备份计划失效，请重新扫描');
+      this.options.onSuppressionsChanged?.(this.currentRoot, '抑制清单已变更');
       await this.audit({ at: Date.now(), action: '撤销抑制', outcome: 'ok', reason: `${result.removed} 条` });
       return this.view();
     });
@@ -943,7 +943,7 @@ export class DuplicateFinder extends EventEmitter implements DupApi {
       scopeRootReal,
     };
     this.suppressionItems = await this.store.put(record);
-    this.options.onSuppressionsChanged?.(root, '抑制清单已变更，旧备份计划失效，请重新扫描');
+    this.options.onSuppressionsChanged?.(root, '抑制清单已变更');
   }
 
   /** 把被抑制的组从结果中移除（撤销后可重新提示） */

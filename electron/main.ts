@@ -413,12 +413,6 @@ function registerIpc(): void {
     resolved: themeKey(),
   }));
 
-  ipcMain.handle('app:open-external', async (_event, url: string) => {
-    if (!isSafeExternalUrl(url)) {
-      throw new Error('仅允许打开 http/https 外部链接');
-    }
-    await shell.openExternal(url);
-  });
 }
 
 function registerAutoIpc(): void {

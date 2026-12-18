@@ -21,6 +21,8 @@ interface Props {
   etaMs: number;
   activeFile?: string;
   assessment: MediaAssessment | null;
+  /** 手动目标目录；assessment 只在针对它时展示，防跨目标串用。 */
+  targetRoot: string;
   quarantine: QuarantineMark | null;
   onPause: () => void;
   onResume: () => void;
@@ -46,7 +48,8 @@ export function ProgressPanel({
   throughput,
   etaMs,
   activeFile,
-  assessment,
+  assessment: rawAssessment,
+  targetRoot,
   quarantine,
   onPause,
   onResume,
@@ -59,6 +62,11 @@ export function ProgressPanel({
   const running = RUNNING.includes(phase);
   const finished = phase === 'completed';
   const quarantined = Boolean(quarantine && !quarantine.released);
+  // 展示层再校验一遍归属：隔离确认看隔离目标的判定，进度区看手动目标的判定。
+  const assessment =
+    rawAssessment && rawAssessment.targetRoot === (quarantine?.targetRoot ?? targetRoot)
+      ? rawAssessment
+      : null;
 
   if (!started) {
     return (
