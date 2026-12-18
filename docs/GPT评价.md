@@ -1,6 +1,7 @@
 # **Backup Studio 仓库解析**
 
-[Eden Backup by IristoId](https://images.openai.com/static-rsc-4/WMIcZjxdKgfhcDASkYyxGNV_nmomOsPsleazvsrTaPes_DkSVgsLLzAZyeBALMX3a_LwGMdmGTbInUK545614zwRahKkeALwUYe95sY9U87ut_Wk9trDqSKnlWdOkZcT180LnaJtvT2joi3oNYCj-j3GDPujQosUDMf004MIL7o?purpose=inline)
+> 来源：外部 GPT 评价原文存档，评价基线为其生成时的仓库状态，未随代码同步更新；与当前实现冲突时以代码与 README 为准。无关配图与外链已清理（Issue #40 F 项）。
+
 
 **Backup Studio**
 
@@ -10,7 +11,7 @@ Electron + React + TypeScript
 
 公开仓库
 
-仓库地址：[GitHub - Su-Qingmu/backup-studio](https://github.com/Su-Qingmu/backup-studio?utm_source=chatgpt.com)
+仓库地址：[GitHub - Su-Qingmu/backup-studio](https://github.com/Su-Qingmu/backup-studio)
 
 先说结论：
 
@@ -82,9 +83,7 @@ Backup Studio 是一个 Windows / Linux 桌面端本地文件备份软件。
 
 项目采用 Electron + React + TypeScript。
 
-[Development | electron-vite](https://images.openai.com/static-rsc-4/sfhzwHqNtNktl-KnQvySdIgJcGWR_vDUOUnXvLzKek4DuTxX7OKJ66zfpcV98berg2ac2gRU4_7lBK8QMH7gTKe0UfPHJurngmPeRJN0JH61XjSBBV9tiZkHD3x7LXcaeA0ViVXxZlgETcfXVByVuWuay-5p_Ni6c9acHNwmgxQ?purpose=inline)
 
-[electron-vite.org](https://electron-vite.org/guide/dev?utm_source=chatgpt.com)
 
 ### **1. 技术栈**
 
@@ -560,7 +559,6 @@ const MAX_ACTIONS = 20000;
 
 另外，README 也明确承认，真实 Electron 原生窗口的界面证据尚未完成取证。
 
-[image](https://www.google.com/s2/favicons?domain=https://github.com\&sz=32)
 
 Su-Qingmu/backup-studio · GitHub
 

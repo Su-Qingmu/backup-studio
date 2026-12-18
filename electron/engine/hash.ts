@@ -65,13 +65,3 @@ export async function hashFilesDetailed(
   await Promise.all(Array.from({ length: workerCount }, () => runOne()));
   return { hashes, errors };
 }
-
-/** 计算一批文件的哈希，带并发上限，避免把磁盘打满成随机寻道。 */
-export async function hashFiles(
-  entries: { key: string; path: string }[],
-  concurrency: number,
-  onProgress?: (done: number, total: number) => void,
-): Promise<Map<string, string>> {
-  const { hashes } = await hashFilesDetailed(entries, concurrency, onProgress);
-  return hashes;
-}

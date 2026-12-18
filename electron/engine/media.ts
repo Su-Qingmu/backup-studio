@@ -1,5 +1,4 @@
 import { promises as fs } from 'node:fs';
-import path from 'node:path';
 import type { EvidenceItem, EvidenceScope, EvidenceStatus, MediaAssessment } from '../../shared/types';
 
 /**
@@ -244,19 +243,4 @@ export function assessMedia(input: AssessInput): MediaAssessment {
     at: Date.now(),
     writable: false,
   };
-}
-
-/** 本机可用空间（字节）；无法获取时返回 null */
-export async function availableBytes(root: string): Promise<number | null> {
-  try {
-    const stat = await fs.statfs(root, { bigint: true });
-    return Number(stat.bavail) * Number(stat.bsize);
-  } catch {
-    return null;
-  }
-}
-
-/** 本机状态目录，用于隔离本机账本 */
-export function localStateDir(userDataDir: string): string {
-  return path.join(userDataDir, 'media-state');
 }

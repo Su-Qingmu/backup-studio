@@ -86,17 +86,3 @@ export function samePathIdentity(a: string, b: string): boolean {
   if (ra && rb) return ra === rb;
   return samePathString(a, b);
 }
-
-/**
- * `child` 是否位于 `dir` 之内（含 `dir` 本身）。
- *
- * 用于「受保护目录的整棵子树不得删除」这类判断。
- */
-export function isUnderDirectory(child: string, dir: string): boolean {
-  const rc = realpathIfExists(child) ?? normalizePath(child);
-  const rd = realpathIfExists(dir) ?? normalizePath(dir);
-  const rel = path.relative(rd, rc);
-  if (!rel) return true;
-  if (rel.startsWith('..') || path.isAbsolute(rel)) return false;
-  return true;
-}

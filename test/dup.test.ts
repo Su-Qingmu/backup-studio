@@ -566,7 +566,7 @@ async function main(): Promise<void> {
         skip('§11-1c 取消后终态是「已取消」，不得被在途进度回调改写', '本次扫描先于取消完成，本例无从检验（时序相关）');
         return;
       }
-      // 扫描仍在跑：迟到��进度回调会把阶段改回「局部哈希」，终态必须守得住
+      // 扫描仍在跑：迟到的进度回调会把阶段改回「局部哈希」，终态必须守得住
       await new Promise<void>((resolve) => setTimeout(resolve, 200));
       assert.equal((await finder.status()).phase, 'cancelled', '取消后不得被在途进度回调改写');
       const final = await promise;

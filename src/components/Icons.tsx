@@ -47,13 +47,6 @@ export function IconCheck(props: IconProps) {
   );
 }
 
-export function IconChevronRight(props: IconProps) {
-  return (
-    <Svg {...props}>
-      <path d="M6 3.5 10.5 8 6 12.5" />
-    </Svg>
-  );
-}
 
 export function IconAlert(props: IconProps) {
   return (

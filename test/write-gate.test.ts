@@ -202,6 +202,28 @@ async function main() {
     assert.ok(actual.evidence.length > 0, '拒写原因必须附证据');
   });
 
+  await test('诊断判定不跨目标串用：检测其他目标不覆盖手动目标 assessment', async () => {
+    const base = trackTempDir(await fs.mkdtemp(path.join(os.tmpdir(), 'bs-assessment-')));
+    const source = path.join(base, 'source');
+    const targetA = path.join(base, 'target-A');
+    const targetB = path.join(base, 'target-B');
+    for (const dir of [source, targetA, targetB]) await fs.mkdir(dir);
+    await fs.writeFile(path.join(source, 'file.txt'), 'sample');
+    const svc = new BackupService(path.join(base, 'local'));
+    await svc.plan(source, targetA, 'copy');
+    await svc.health(targetA);
+    const before = svc.getState();
+    assert.equal(before.targetRoot, targetA);
+    assert.equal(before.assessment?.targetRoot, targetA);
+    // 自动配对后台探测 / writeGate 检测其他目标后，手动目标判定必须原样保留。
+    await svc.writeGate(targetB);
+    const after = svc.getState();
+    assert.equal(after.targetRoot, targetA);
+    assert.equal(after.assessment?.targetRoot, targetA, '其他目标的判定不得覆盖手动目标 assessment');
+    // 其他目标的许可仍按目标单独缓存，不受影响。
+    assert.ok(after.writePermits?.[targetB], '目标 B 的写入许可应单独发布');
+  });
+
   console.log(`\n${runner.summary()}`);
   process.exit(runner.failed === 0 ? 0 : 1);
 }

@@ -23,18 +23,46 @@
  *   node scripts/gh-api.mjs post repos/Su-Qingmu/backup-studio/pulls/16/reviews \
  *        --body '{"event":"COMMENT","body":"..."}'
  *
- * <path> 可写相对仓库的 API 路径（不含前导斜杠），也可写完整 URL。
+ * <path> 可写相对仓库的 API 路径（不含前导斜杠），也可写完整 URL；
+ * 完整 URL 只允许 https://api.github.com（默认端口、无 userinfo），其余一律拒绝，
+ * 且在读取凭据之前拒绝。重定向不自动跟随，避免凭据被带到其他主机。
  *
  * 退出码：0 成功；2 凭据不可用；3 网络失败；4 GitHub 返回错误状态码；5 参数错误。
  */
 
 import { execFileSync } from 'node:child_process';
+import { pathToFileURL } from 'node:url';
 
 const EXIT_OK = 0;
 const EXIT_NO_CREDENTIAL = 2;
 const EXIT_NETWORK = 3;
 const EXIT_HTTP = 4;
 const EXIT_USAGE = 5;
+
+const API_HOST = 'api.github.com';
+
+/**
+ * 把 <path> 解析成可携带凭据的目标 URL；不合法返回 null。
+ * 只允许 HTTPS + api.github.com + 默认端口（或显式 443）+ 无 userinfo。
+ * 相对路径拼到 https://api.github.com/ 之下；协议相对写法（//host/...）按完整 URL 校验，
+ * 因此会被拒绝。凭据读取必须发生在本校验通过之后。
+ */
+export function resolveTargetUrl(pathArg) {
+  if (typeof pathArg !== 'string' || pathArg.length === 0) return null;
+  let url;
+  try {
+    url = /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(pathArg) || pathArg.startsWith('//')
+      ? new URL(pathArg.startsWith('//') ? `https:${pathArg}` : pathArg)
+      : new URL(`https://${API_HOST}/${pathArg.replace(/^\/+/, '')}`);
+  } catch {
+    return null;
+  }
+  if (url.protocol !== 'https:') return null;
+  if (url.hostname !== API_HOST) return null;
+  if (url.port !== '' && url.port !== '443') return null;
+  if (url.username !== '' || url.password !== '') return null;
+  return url.toString();
+}
 
 /** 从 Git Credential Manager 取 GitHub token；失败返回 null（绝不打印凭据值）。 */
 function readToken() {
@@ -68,11 +96,14 @@ async function closeHttp() {
   }
 }
 
-async function main() {
-  const argv = process.argv.slice(2);
+export async function run(argv, deps = {}) {
+  const readTokenFn = deps.readToken ?? readToken;
+  const fetchFn = deps.fetch ?? fetch;
+  const log = deps.log ?? console.log;
+  const error = deps.error ?? console.error;
 
   if (argv.length === 0 || argv[0] === '-h' || argv[0] === '--help') {
-    console.log(
+    log(
       'Usage: node gh-api.mjs <get|post|put|patch|delete> <path> [--fields a,b] [--pretty] [--body <json>]'
     );
     return argv.length === 0 ? EXIT_USAGE : EXIT_OK;
@@ -81,11 +112,11 @@ async function main() {
   const [methodRaw, pathArg, ...rest] = argv;
   const method = methodRaw.toLowerCase();
   if (!['get', 'post', 'put', 'patch', 'delete'].includes(method)) {
-    console.error(`[gh-api] 不支持的 method: ${methodRaw}`);
+    error(`[gh-api] 不支持的 method: ${methodRaw}`);
     return EXIT_USAGE;
   }
   if (!pathArg) {
-    console.error('[gh-api] 缺少 <path> 参数');
+    error('[gh-api] 缺少 <path> 参数');
     return EXIT_USAGE;
   }
 
@@ -107,23 +138,25 @@ async function main() {
     } else if (arg.startsWith('--body=')) {
       body = arg.slice('--body='.length);
     } else {
-      console.error(`[gh-api] 未知参数: ${arg}`);
+      error(`[gh-api] 未知参数: ${arg}`);
       return EXIT_USAGE;
     }
   }
 
-  const token = readToken();
+  const url = resolveTargetUrl(pathArg);
+  if (url === null) {
+    error('[gh-api] 目标 URL 不合法：只允许 https://api.github.com（默认端口、无 userinfo）。未读取凭据，未发出请求。');
+    return EXIT_USAGE;
+  }
+
+  const token = readTokenFn();
   if (!token) {
-    console.error('[gh-api] 无法从 Git Credential Manager 取得 GitHub 凭据，未发出任何请求。');
-    console.error(
+    error('[gh-api] 无法从 Git Credential Manager 取得 GitHub 凭据，未发出任何请求。');
+    error(
       '[gh-api] 请确认 `git credential-manager get` 可用（输入 protocol=https / host=github.com）。'
     );
     return EXIT_NO_CREDENTIAL;
   }
-
-  const url = /^https?:\/\//.test(pathArg)
-    ? pathArg
-    : `https://api.github.com/${pathArg.replace(/^\/+/, '')}`;
 
   const headers = {
     Authorization: `Bearer ${token}`,
@@ -135,23 +168,33 @@ async function main() {
 
   let response;
   try {
-    response = await fetch(url, {
+    response = await fetchFn(url, {
       method: method.toUpperCase(),
       headers,
       body: body === null ? undefined : body,
+      // 不自动跟随重定向：3xx 若指向其他主机，跟随会把 Authorization 带出 api.github.com。
+      redirect: 'manual',
     });
   } catch (err) {
-    console.error(`[gh-api] 网络请求失败：${err?.message ?? err}`);
+    error(`[gh-api] 网络请求失败：${err?.message ?? err}`);
     return EXIT_NETWORK;
   }
 
   const text = await response.text();
 
+  if (response.status >= 300 && response.status < 400) {
+    error(
+      `[gh-api] GitHub 返回重定向 HTTP ${response.status}，按策略不自动跟随（避免凭据越界）。` +
+        '请改用重定向后的 api.github.com 路径重试。'
+    );
+    return EXIT_HTTP;
+  }
+
   if (!response.ok) {
-    console.error(
+    error(
       `[gh-api] GitHub 返回 HTTP ${response.status} ${response.statusText}。目标操作未完成。`
     );
-    if (text) console.error(text);
+    if (text) error(text);
     return EXIT_HTTP;
   }
 
@@ -167,7 +210,7 @@ async function main() {
       const value = key.includes('.')
         ? key.split('.').reduce((acc, part) => (acc == null ? acc : acc[part]), payload)
         : payload?.[key];
-      console.log(
+      log(
         `${key}=${
           value === undefined
             ? '<null>'
@@ -178,13 +221,17 @@ async function main() {
       );
     }
   } else if (pretty) {
-    console.log(JSON.stringify(payload, null, 2));
+    log(JSON.stringify(payload, null, 2));
   } else {
-    console.log(typeof payload === 'string' ? payload : JSON.stringify(payload));
+    log(typeof payload === 'string' ? payload : JSON.stringify(payload));
   }
 
   return EXIT_OK;
 }
 
-process.exitCode = await main();
-await closeHttp();
+const invokedAsScript =
+  process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href;
+if (invokedAsScript) {
+  process.exitCode = await run(process.argv.slice(2));
+  await closeHttp();
+}

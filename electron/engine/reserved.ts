@@ -72,8 +72,3 @@ export function reservedConflict(
 export function isForeignEngineEntry(relPath: string): boolean {
   return reservedConflict(relPath, 'dir', CASE_INSENSITIVE_PATHS) !== null;
 }
-
-/** 保留状态在目标根下的相对路径 */
-export function reservedPath(name: string): string {
-  return `${META_DIR}/${name}`;
-}

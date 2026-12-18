@@ -3,8 +3,6 @@
  * 所有跨进程数据结构都必须在此收敛，避免 Electron IPC 两侧定义漂移。
  */
 
-export type ThemeMode = 'light' | 'dark' | 'system';
-
 /** 备份任务生命周期状态机 */
 export type BackupPhase =
   | 'idle'
@@ -494,14 +492,4 @@ export interface RecoverableJob {
   activeFiles?: string[];
   /** 中断原因 */
   reason?: string;
-}
-
-/** 引擎层向渲染层推送的事件 */
-export interface EngineEvents {
-  state: AppState;
-  plan: { actions: PlanAction[]; summary: PlanSummary; requiresConfirmation: boolean; confirmReason: string };
-  progress: { copiedBytes: number; bytes: number; activeFile?: string; throughput: number; etaMs: number };
-  action: PlanAction;
-  log: LogEntry;
-  media: MediaState;
 }

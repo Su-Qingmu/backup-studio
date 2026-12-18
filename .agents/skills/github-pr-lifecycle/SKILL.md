@@ -20,7 +20,7 @@ description: 在 Backup Studio 仓库完成 GitHub Pull Request 的完整生命�
 
 ### 0.1 本仓库事实基线
 
-下列事实已实测确认（2026-11-23）。**每个新任务仍需重新核实关键项**，但不必从零发现环境。
+下表是历史观察（2026-11-23 实测），不是当前事实。**每个新任务必须重新核实**：仓库配置用 `gh repo view` / API 查询，工作流触发以 `.github/workflows/` 当前文件为准，测试套件以 `package.json` 的 `test` 链为准，身份以 `gh auth status` 为准。
 
 | 项 | 事实 |
 | --- | --- |
@@ -30,23 +30,18 @@ description: 在 Backup Studio 仓库完成 GitHub Pull Request 的完整生命�
 | 合并选项 | `allow_squash_merge` / `allow_merge_commit` / `allow_rebase_merge` 均为 `true`；`delete_branch_on_merge` 为 `false` |
 | CI 工作流 | `.github/workflows/ci.yml`；步骤序：`checkout` → `setup-node`(Node 22, npm cache) → `npm ci` → `npm run typecheck` → `npm run build:renderer` → `npm run build:electron` → `npm test` |
 | Release 工作流 | `.github/workflows/release.yml`（tag `v*.*.*`）、`.github/workflows/release-demo.yml`（tag `v0.1demo`） |
-| 本地验证命令 | `npm run typecheck`、`npm run build:renderer`、`npm run build:electron`、`npm test`（**8 套**：engine / auto-sync / write-gate / recycle / transaction-recovery / dup / reveal-authority / recycle-crash） |
-| GitHub 身份 | 主账号 `Su-Qingmu`（凭据在 Git Credential Manager，键 `git:https://github.com`） |
+| 本地验证命令 | `npm run typecheck`、`npm run build:renderer`、`npm run build:electron`、`npm test`（套件清单以 `package.json` 的 `test` 链为准，勿在此硬编码数量） |
+| GitHub 身份 | 以 `gh auth status` 当前登录账号为准，不预设账号或凭据存放方式 |
 | 模块布局 | 引擎 `electron/engine/`、主进程 IPC、渲染层 `src/`、共享契约 `shared/`、测试 `test/` |
 
-**当前工作区存在未提交改动**（审查 PR #16 期间临时停用自动触发）：
-
-- `.github/workflows/ci.yml`：`push` / `pull_request` 触发器被注释，只保留 `workflow_dispatch`。
-- `.github/workflows/release.yml`、`.github/workflows/release-demo.yml`：tag 触发器同样被注释，只保留 `workflow_dispatch`。
-
-后果：**push 与 PR 不会自动触发 CI 与 Release**，只有手动 `workflow_dispatch` 能跑。按规范默认**不修改、不恢复、不删除**这些配置；也不得把「未触发」描述成「CI 通过」。
+工作流触发状态以 `.github/workflows/` 当前文件为准：任务开始时先读触发配置再判断 push/PR/tag 是否自动触发；未触发不得描述成「CI 通过」。历史注记：2026-11-23 审查 PR #16 期间曾临时停用自动触发，该状态不代表现在。
 
 ### 0.2 工具调用路径
 
 GitHub 平台操作（PR 查询、Review、合并、CI 状态）**优先使用 `gh` CLI**；**仅当本机未安装 `gh` CLI 时**，回退到本 Skill 原有的 REST API 规则。
 
-- `gh` 位于 `C:\Program Files\GitHub CLI\gh.exe`（v2.105.0）；当前 PowerShell 会话 PATH 未刷新时用全路径调用。
-- `gh` 未登录：用 `git credential-manager get` 取 token（输入 `protocol=https\nhost=github.com\n`），经 `$env:GH_TOKEN` 与 `$env:GITHUB_TOKEN` 注入后调用 `gh`（现成封装见 `D:\My file\桌面\backup-studio-automation\ghx.ps1`，该目录已删除则按同模式自写）；**token 值不得打印到 stdout、日志或报告**。
+- `gh` 的位置与版本以当前机器为准（`gh --version` / `where.exe gh` 查询），不在此硬编码路径。
+- `gh` 未登录：用 `git credential-manager get` 取 token（输入 `protocol=https\nhost=github.com\n`），经 `$env:GH_TOKEN` 与 `$env:GITHUB_TOKEN` 注入后调用 `gh`（封装脚本如有，以当前机器实际存在者为准）；**token 值不得打印到 stdout、日志或报告**。
 - 代码推送：新建 PR 用 `gh pr create`（会自动推送 head 分支）；向既有分支推送提交用 `git push`（代理写法见 [合并与门禁策略](./references/merge-policy.md)）。安全红线不变：不得向 `main` 直接推送、不得强制推送。
 
 本机未安装 `gh` CLI 时，回退到内置助手：
@@ -58,7 +53,7 @@ node .agents/skills/github-pr-lifecycle/scripts/gh-api.mjs post repos/Su-Qingmu/
 
 - 凭据由脚本内部从 Git Credential Manager 读取，**不会打印到 stdout**。
 - 退出码：`0` 成功 / `2` 凭据不可用 / `3` 网络失败 / `4` GitHub 返回错误状态码 / `5` 参数错误。**非 0 时不得声称操作成功。**
-- 需要绕过助手直接调用时：凭据用 `git credential-manager get`（注意 `git credential fill` 在本机会报 `refusing to work with credential missing protocol field`，不可用）；`curl` 需要 `--ssl-no-revoke`（schannel 的 `CRYPT_E_NO_REVOCATION_CHECK` 会让 curl 以 exit 35 失败）；系统代理 `127.0.0.1:3067`（Karing）**可能处于关闭状态**，探测端口在监听再决定是否走代理。
+- 需要绕过助手直接调用时：凭据用 `git credential-manager get`（注意 `git credential fill` 在本机会报 `refusing to work with credential missing protocol field`，不可用）；`curl` 需要 `--ssl-no-revoke`（schannel 的 `CRYPT_E_NO_REVOCATION_CHECK` 会让 curl 以 exit 35 失败）；系统代理地址与端口以当前机器配置为准，探测端口在监听再决定是否走代理。
 - `git push` 的代理写法与两条合并路径的选择见 [合并与门禁策略](./references/merge-policy.md)。
 
 ### 0.3 按需读取的参考文档
@@ -203,9 +198,9 @@ CI 失败必须先归类，再判断：
 CI 状态必须准确区分：`Success` / `Failure` / `Pending` / `Cancelled` / `Skipped` / `Neutral` / `Not run`。
 **不得将 Skipped、Pending、Cancelled、Neutral 或 Not run 描述为 CI 通过，也不得把「未触发」描述成「通过」。**
 
-> **本仓库的真实基线示例**：PR #16 的 head `729ac88` 与 base `39f5796`（main）两次 CI 运行**失败在同一处**——`Run all tests` 步骤中 `test/dup.test.ts` 的 **T13**（还原成功后索引写失败）与 **T26**（存放路径是 UNC 网络路径），其余 8 套测试全部通过。这属于**基线已有失败**，不是 PR 引入。
+> **本仓库的真实基线示例**：PR #16 的 head `729ac88` 与 base `39f5796`（main）两次 CI 运行**失败在同一处**——`Run all tests` 步骤中 `test/dup.test.ts` 的 **T13**（还原成功后索引写失败）与 **T26**（存放路径是 UNC 网络路径），其余套件全部通过。这属于**基线已有失败**，不是 PR 引入。
 
-**CI 自动触发配置**：默认**不修改** `.github/workflows/` 的触发配置。若仓库已临时停用（当前即是），保留现状、如实说明哪些工作流不会自动触发、检查是否仍支持手动触发，**不得擅自恢复或删除**。若用户明确要求临时停用：只改自动触发配置、尽量保留 `workflow_dispatch`、保留原有 jobs/steps/测试命令与测试代码、不删测试、不注释业务代码或测试逻辑、记录原始触发配置与恢复方法。**不得通过修改 Required Checks 或绕过分支保护来消除红灯。**
+**CI 自动触发配置**：默认**不修改** `.github/workflows/` 的触发配置。触发状态以当前文件为准；若发现已临时停用，保留现状、如实说明哪些工作流不会自动触发、检查是否仍支持手动触发，**不得擅自恢复或删除**。若用户明确要求临时停用：只改自动触发配置、尽量保留 `workflow_dispatch`、保留原有 jobs/steps/测试命令与测试代码、不删测试、不注释业务代码或测试逻辑、记录原始触发配置与恢复方法。**不得通过修改 Required Checks 或绕过分支保护来消除红灯。**
 
 ---
 
