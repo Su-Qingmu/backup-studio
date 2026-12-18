@@ -1228,7 +1228,8 @@ export class BackupService extends EventEmitter {
     // state.assessment 是手动目标的展示状态：检测其他目标（自动配对后台探测、
     // writeGate 任意目标）不得覆盖它，否则手动界面会显示别的介质的判定与证据。
     // 其他目标的结论仍按目标缓存在 reports/permits 里，不受影响。
-    if (relevant) this.state.assessment = report.assessment;
+    // 赋值时重查归属：检测期间 plan 可能已切到其他目标，快照 relevant 不够。
+    if (this.state.targetRoot === targetRoot) this.state.assessment = report.assessment;
     // 许可与判定同源：界面只消费主进程的裁决，不再自行推导安全规则。
     const permit = await this.buildWritePermit(targetRoot, report);
     this.permits.set(targetRoot, permit);

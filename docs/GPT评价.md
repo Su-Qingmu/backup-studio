@@ -11,7 +11,7 @@ Electron + React + TypeScript
 
 公开仓库
 
-仓库地址：[GitHub - Su-Qingmu/backup-studio](https://github.com/Su-Qingmu/backup-studio?utm_source=chatgpt.com)
+仓库地址：[GitHub - Su-Qingmu/backup-studio](https://github.com/Su-Qingmu/backup-studio)
 
 先说结论：
 
@@ -559,7 +559,6 @@ const MAX_ACTIONS = 20000;
 
 另外，README 也明确承认，真实 Electron 原生窗口的界面证据尚未完成取证。
 
-[image](https://www.google.com/s2/favicons?domain=https://github.com\&sz=32)
 
 Su-Qingmu/backup-studio · GitHub
 

@@ -64,7 +64,7 @@ export function ProgressPanel({
   const quarantined = Boolean(quarantine && !quarantine.released);
   // 展示层再校验一遍归属：隔离确认看隔离目标的判定，进度区看手动目标的判定。
   const assessment =
-    rawAssessment && rawAssessment.targetRoot === (quarantine?.targetRoot ?? targetRoot)
+    rawAssessment && rawAssessment.targetRoot === (quarantined ? quarantine?.targetRoot : targetRoot)
       ? rawAssessment
       : null;
 
